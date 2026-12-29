@@ -154,6 +154,6 @@ The frontend reads `NEXT_PUBLIC_API_BASE` for the backend address (default `http
   documents survive restarts. `--no-cpu-throttling` lets documents be read after the upload request has ended. Keep one API
   instance for now: the attempt limits and advisor chats are still held in memory. Workers can be scaled freely.
 
-## Authors
+## Author
 
-Saksam Saraff · Shyam Sundar Karmakar
+Saksam Saraff
