@@ -33,8 +33,8 @@ def create_consent(order_id: str, lead_id: str | None, lang: str = "en") -> dict
         "data_categories": DATA_CATEGORIES,
         "not_used_for": NOT_USED_FOR,
         "processing": ["OCR on Accel servers in India", "Mock GSTN and Udyam registry lookup", "Rule checks; a person checks only unclear cases"],
-        "aadhaar_masking": "First 8 digits removed from text and page images before anything is stored",
-        "raw_document_retention": f"Not stored after an automatic decision. Unclear cases: kept encrypted until a reviewer decides, at most {VAULT_MAX_DAYS} days",
+        "aadhaar_masking": "First 8 digits removed from text and page images before a reviewer sees them or anything is kept",
+        "raw_document_retention": f"Held encrypted only while they are being read, then deleted. Unclear cases: kept encrypted until a reviewer decides, at most {VAULT_MAX_DAYS} days",
         "data_retention_days": RECORD_RETENTION_DAYS,
         "language_shown": lang,
         "withdrawal_endpoint": "/api/v1/consent/withdraw",
@@ -67,15 +67,18 @@ def active_consent(consent_id: str, order_id: str) -> bool:
     return bool(r and r["status"] == "active" and r["order_id"] == order_id)
 
 
+@store.tx()
 def withdraw(consent_id: str) -> dict:
-    from udyam import orders
+    from udyam import jobs, orders
     r = store.one("SELECT * FROM consents WHERE consent_id=?", (consent_id,))
     if not r:
         raise KeyError(consent_id)
+    orders._row(r["order_id"], lock=True)
     if r["status"] == "withdrawn":
         return get_consent(consent_id)
     now = time.time()
     store.x("UPDATE consents SET status='withdrawn', withdrawn_at=? WHERE consent_id=?", (now, consent_id))
+    jobs.cancel(r["order_id"])
     deleted = purge(r["order_id"], "consent withdrawn")
     orders.erase_kyc(r["order_id"])
     store.log("consent_withdrawn", f"Consent {consent_id} withdrawn. {deleted} stored page(s) deleted and KYC details erased", r["lead_id"], r["order_id"], "customer")
@@ -85,6 +88,9 @@ def withdraw(consent_id: str) -> dict:
 def _fernet():
     from cryptography.fernet import Fernet
     key = os.getenv("KYC_VAULT_KEY")
+    if not key and store.is_postgres():
+        # a key kept on this machine would be lost with it, and the stored pages with the key
+        raise RuntimeError("set KYC_VAULT_KEY when using PostgreSQL")
     if not key:
         path = os.path.join(DATA_DIR, ".vault_key")
         if not os.path.exists(path):
@@ -101,50 +107,54 @@ def _safe(s: str) -> str:
     return s
 
 
+def encrypt(data: bytes) -> bytes:
+    return _fernet().encrypt(data)
+
+
+def decrypt(data: bytes) -> bytes:
+    return _fernet().decrypt(bytes(data))
+
+
 # only REVIEW cases get stored, and only the cleaned + masked page
+@store.tx()
 def put_pages(order_id: str, pages: dict[str, dict]) -> int:
     """pages: slot -> {"png": bytes, "size": [w, h], "boxes": {...}}."""
-    d = os.path.join(VAULT_DIR, _safe(order_id))
-    if os.path.isdir(d):
-        shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d, exist_ok=True)
-    f = _fernet()
-    n = 0
-    meta = {"stored_at": time.time(), "slots": {}}
+    _safe(order_id)
+    store.x("DELETE FROM vault_pages WHERE order_id=?", (order_id,))
+    now = time.time()
+    meta = {"stored_at": now, "slots": {}}
+    rows = []
     for slot, pg in pages.items():
         if not pg.get("png"):
             continue
-        with open(os.path.join(d, f"{_safe(slot)}.bin"), "wb") as fh:
-            fh.write(f.encrypt(pg["png"]))
+        rows.append((order_id, _safe(slot), encrypt(pg["png"]), now))
         meta["slots"][slot] = {"size": pg.get("size"), "boxes": pg.get("boxes", {}), "doctype": pg.get("doctype")}
-        n += 1
-    with open(os.path.join(d, "meta.bin"), "wb") as fh:
-        fh.write(f.encrypt(json.dumps(meta).encode()))
-    return n
+    store.many("INSERT INTO vault_pages VALUES (?,?,?,?)", [*rows, (order_id, "meta", encrypt(json.dumps(meta).encode()), now)])
+    return len(rows)
+
+
+def _held(order_id: str, slot: str) -> bytes | None:
+    r = store.one("SELECT data FROM vault_pages WHERE order_id=? AND slot=?", (_safe(order_id), _safe(slot)))
+    return decrypt(r["data"]) if r else None
 
 
 def get_page(order_id: str, slot: str) -> bytes | None:
-    path = os.path.join(VAULT_DIR, _safe(order_id), f"{_safe(slot)}.bin")
-    if not os.path.exists(path):
-        return None
-    return _fernet().decrypt(open(path, "rb").read())
+    return None if slot == "meta" else _held(order_id, slot)
 
 
 def vault_meta(order_id: str) -> dict | None:
-    path = os.path.join(VAULT_DIR, _safe(order_id), "meta.bin")
-    if not os.path.exists(path):
+    raw = _held(order_id, "meta")
+    if raw is None:
         return None
-    meta = json.loads(_fernet().decrypt(open(path, "rb").read()))
+    meta = json.loads(raw)
     meta["purge_after"] = meta["stored_at"] + VAULT_MAX_DAYS * 86400
     return meta
 
 
+@store.tx()
 def purge(order_id: str, reason: str) -> int:
-    d = os.path.join(VAULT_DIR, _safe(order_id))
-    if not os.path.isdir(d):
-        return 0
-    n = len([x for x in os.listdir(d) if x.endswith(".bin") and x != "meta.bin"])
-    shutil.rmtree(d, ignore_errors=True)
+    n = store.x("DELETE FROM vault_pages WHERE order_id=? AND slot<>'meta'", (_safe(order_id),))
+    store.x("DELETE FROM vault_pages WHERE order_id=?", (order_id,))
     if n:
         store.log("vault_purged", f"{n} stored document page(s) deleted ({reason})", None, order_id, "system")
     return n
@@ -152,26 +162,29 @@ def purge(order_id: str, reason: str) -> int:
 
 def sweep() -> int:
     """Deletes anything past its retention limit."""
-    if not os.path.isdir(VAULT_DIR):
-        return 0
-    n = 0
-    for oid in os.listdir(VAULT_DIR):
-        try:
-            meta = vault_meta(oid)
-        except Exception:
-            meta = None
-        if meta is None or time.time() > meta["purge_after"]:
-            n += purge(oid, "retention limit reached")
+    from udyam import jobs
+    jobs.sweep()
+    limit = time.time() - VAULT_MAX_DAYS * 86400
+    n = sum(purge(r["order_id"], "retention limit reached")
+            for r in store.q("SELECT DISTINCT order_id FROM vault_pages WHERE stored_at<?", (limit,)))
+    # pages written to disk by versions before the vault moved into the database
+    if os.path.isdir(VAULT_DIR):
+        for d in os.listdir(VAULT_DIR):
+            path = os.path.join(VAULT_DIR, d)
+            if re.fullmatch(r"ACC-[0-9A-F]{8}", d) and os.path.getmtime(path) < limit:
+                shutil.rmtree(path, ignore_errors=True)
     return n
 
 
 def storage_report() -> dict:
     """Where data lives, for the console and the privacy note."""
-    held = os.listdir(VAULT_DIR) if os.path.isdir(VAULT_DIR) else []
+    held = store.one("SELECT COUNT(DISTINCT order_id) AS n FROM vault_pages")["n"]
+    pg = store.is_postgres()
     return {
-        "database": os.path.abspath(store.DB_PATH), "engine": "SQLite (WAL), on disk, survives restarts",
-        "vault_dir": os.path.abspath(VAULT_DIR), "vault_encryption": "Fernet (AES-128-CBC + HMAC-SHA256), key from KYC_VAULT_KEY or data/.vault_key",
-        "orders_with_documents_held": len(held), "vault_max_days": VAULT_MAX_DAYS, "record_retention_days": RECORD_RETENTION_DAYS,
+        "database": "PostgreSQL" if pg else os.path.abspath(store.DB_PATH),
+        "engine": "PostgreSQL, survives restarts" if pg else "SQLite (WAL), a local file for development",
+        "vault_dir": "vault_pages table", "vault_encryption": "Fernet (AES-128-CBC + HMAC-SHA256), key from KYC_VAULT_KEY" + ("" if pg else " or data/.vault_key"),
+        "orders_with_documents_held": held, "vault_max_days": VAULT_MAX_DAYS, "record_retention_days": RECORD_RETENTION_DAYS,
         "consents": store.one("SELECT COUNT(*) AS n FROM consents")["n"],
         "consents_withdrawn": store.one("SELECT COUNT(*) AS n FROM consents WHERE status='withdrawn'")["n"],
     }

@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 import threading
-from udyam import data_loader, advisor, voice, recommender, store, crm, orders, kyc_service, privacy
+from udyam import auth, data_loader, advisor, voice, recommender, store, crm, orders, jobs, kyc_service, privacy
 import asyncio, json as _json, re as _re, time as _time
 from fastapi import Request
 from fastapi.responses import StreamingResponse, Response
@@ -30,6 +30,8 @@ app = FastAPI(title="Udyam Digital, Core API", version="0.1.0",
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 SESSIONS: dict[str, dict] = {}
+# made by the customer's browser and private to it: it is what proves a lead is theirs
+SessionId = Field(..., min_length=16, max_length=80)
 
 
 def _ticker():
@@ -48,6 +50,16 @@ def _ticker():
 
 @app.on_event("startup")
 def _boot():
+    for role in auth.disabled_roles():
+        print(f"{role} login is off: set {auth.ROLE_ENV[role]} to a private password of at least {auth.MIN_PASSWORD} characters")
+    if store.is_postgres():
+        # stop here, not at the first customer, if the key or the database is missing. It also loads
+        # the driver before any thread starts: two threads importing it at once can fail
+        privacy.encrypt(b"")
+        store.pool()
+        threading.Thread(target=store.listen_forever, daemon=True).start()
+    for _ in range(int(os.getenv("KYC_WORKERS", "1"))):
+        threading.Thread(target=jobs.work, args=(threading.Event(),), daemon=True).start()
     threading.Thread(target=crm.ensure_seed, daemon=True).start()
     threading.Thread(target=_ticker, daemon=True).start()
     if voice.enabled():
@@ -80,7 +92,7 @@ class QuoteRequest(BaseModel):
 
 
 class AdvisorRequest(BaseModel):
-    session_id: str = "demo"
+    session_id: str = SessionId
     text: str = ""
     profile: Optional[Profile] = None
     lang: str = "en"
@@ -94,39 +106,40 @@ class KycRequest(BaseModel):
 
 
 # sales and verifier are separate logins, docs are verifier only
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "accel-admin")
-VERIFIER_PASSWORD = os.getenv("VERIFIER_PASSWORD", "accel-verify")
-
-
-def _token(role: str) -> str:
-    import hashlib
-    pw = ADMIN_PASSWORD if role == "sales" else VERIFIER_PASSWORD
-    return hashlib.sha256(f"udyam-{role}|{pw}".encode()).hexdigest()[:32]
+LOGIN_BY_IP = auth.RateLimit(10)
+RESUME_BY_REF = auth.RateLimit(5)
+RESUME_BY_IP = auth.RateLimit(30)
 
 
 class AdminLogin(BaseModel):
-    password: str
+    password: str = Field(..., max_length=200)
 
 
 @app.post("/api/v1/admin/login")
-def admin_login(req: AdminLogin):
-    if req.password == ADMIN_PASSWORD:
-        return {"token": _token("sales"), "role": "sales"}
-    if req.password == VERIFIER_PASSWORD:
-        return {"token": _token("verifier"), "role": "verifier"}
-    raise HTTPException(401, "wrong password")
+def admin_login(req: AdminLogin, request: Request):
+    ip = auth.client_ip(request)
+    if not LOGIN_BY_IP.take(ip):
+        raise HTTPException(429, "Too many attempts. Please try again in 15 minutes.")
+    role = auth.check_password(req.password)
+    if not role:
+        raise HTTPException(401, "wrong password")
+    LOGIN_BY_IP.give_back(ip)
+    return auth.start_session(role)
 
 
-def _role(authorization: str = "", t: str = "") -> str | None:
-    tok = (authorization.replace("Bearer ", "").strip() or t or "").strip()
-    for role in ("sales", "verifier"):
-        if tok and tok == _token(role):
-            return role
-    return None
+def _bearer(authorization: str) -> str:
+    kind, _, token = authorization.partition(" ")
+    return token.strip() if kind.lower() == "bearer" else ""
 
 
-def _auth(authorization: str, roles: tuple = ("sales", "verifier"), t: str = "") -> str:
-    role = _role(authorization, t)
+@app.post("/api/v1/admin/logout")
+def admin_logout(authorization: str = Header(default="")):
+    auth.end_session(_bearer(authorization))
+    return {"ok": True}
+
+
+def _auth(authorization: str, roles: tuple = ("sales", "verifier")) -> str:
+    role = auth.session_role(_bearer(authorization))
     if role is None:
         raise HTTPException(401, "unauthorized")
     if role not in roles:
@@ -230,8 +243,8 @@ def admin_kyc_sample_ocr(case_id: str, authorization: str = Header(default="")):
 
 
 @app.get("/api/v1/admin/kyc/samples/{case_id}/pages/{slot}")
-def admin_kyc_sample_page(case_id: str, slot: str, t: str = "", authorization: str = Header(default="")):
-    _auth(authorization, ("verifier",), t)
+def admin_kyc_sample_page(case_id: str, slot: str, authorization: str = Header(default="")):
+    _auth(authorization, ("verifier",))
     png = kyc_service.sample_page(case_id, slot)
     if not png:
         raise HTTPException(404, "run OCR on this applicant first")
@@ -255,9 +268,9 @@ def verify_queue(authorization: str = Header(default="")):
 
 
 @app.get("/api/v1/verify/orders/{order_id}/pages/{slot}")
-def verify_page(order_id: str, slot: str, t: str = "", authorization: str = Header(default="")):
+def verify_page(order_id: str, slot: str, authorization: str = Header(default="")):
     """A held document page, decrypted for the reviewer only."""
-    _auth(authorization, ("verifier",), t)
+    _auth(authorization, ("verifier",))
     try:
         png = privacy.get_page(order_id, slot)
     except ValueError:
@@ -275,9 +288,9 @@ def admin_storage(authorization: str = Header(default="")):
 
 
 @app.get("/api/v1/admin/stream")
-async def admin_stream(request: Request, t: str = ""):
+async def admin_stream(request: Request, authorization: str = Header(default="")):
     """Server-Sent Events for the console."""
-    _auth("", t=t)
+    _auth(authorization)
     return StreamingResponse(_sse(request, lambda e: True), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
@@ -287,13 +300,13 @@ def _owner(order_id: str, key: str):
     real = orders.access_key(order_id)
     if real is None:
         raise HTTPException(404, "unknown order")
-    if not key or not hmac.compare_digest(real, key):
+    if not key or not hmac.compare_digest(real.encode(), key.encode()):
         raise HTTPException(403, "this order belongs to someone else")
 
 
 @app.get("/api/v1/orders/{order_id}/stream")
-async def order_stream(order_id: str, request: Request, k: str = ""):
-    _owner(order_id, k)
+async def order_stream(order_id: str, request: Request, x_order_key: str = Header(default="")):
+    _owner(order_id, x_order_key)
     row = store.one("SELECT lead_id FROM orders WHERE order_id=?", (order_id,))
     lead = row["lead_id"]
     return StreamingResponse(_sse(request, lambda e: e["order_id"] == order_id or (lead and e["lead_id"] == lead)),
@@ -378,7 +391,7 @@ class OrderRequest(BaseModel):
     items: list[QuoteItem]
     business: Optional[str] = None
     contact: Optional[str] = None
-    session_id: str = "demo"
+    session_id: str = SessionId
     lang: str = "en"
 
 
@@ -394,12 +407,15 @@ def create_order(req: OrderRequest):
         req.business = _re.sub(r"\s+", " ", req.business).strip()
         if _re.search(r"[^\x00-\x7F]", req.business) or not _re.search(r"[A-Za-z]", req.business):
             raise HTTPException(422, "Please write the business name in English letters, as on your GST certificate")
-    lead_id = req.lead_id or crm.upsert_live_lead(req.session_id, prof, quote, req.lang, req.business, req.contact)
-    if req.business or req.contact:
-        crm.set_business(lead_id, req.business, req.contact)
-    o = orders.create_order(lead_id, quote, req.business, store.canon_city(prof.get("city")))
-    if req.contact:
-        orders.set_phone(o["order_id"], req.contact)
+    with store.tx():
+        # a lead id is not a secret, so it only counts when it came from this same session
+        mine = req.lead_id if crm.owns_lead(req.lead_id, req.session_id) else None
+        lead_id = mine or crm.upsert_live_lead(req.session_id, prof, quote, req.lang, req.business, req.contact)
+        if req.business or req.contact:
+            crm.set_business(lead_id, req.business, req.contact)
+        o = orders.create_order(lead_id, quote, req.business, store.canon_city(prof.get("city")))
+        if req.contact:
+            orders.set_phone(o["order_id"], req.contact)
     return o
 
 
@@ -421,22 +437,18 @@ class PhoneRequest(BaseModel):
     phone: str
 
 
-_RESUME_TRIES: dict[str, list[float]] = {}
-
-
 @app.post("/api/v1/orders/resume")
 def resume_order(req: ResumeRequest, request: Request):
-    import time as _t
-    who = f"{request.client.host if request.client else ''}|{req.ref.strip().upper()}"
-    now = _t.time()
-    tries = [x for x in _RESUME_TRIES.get(who, []) if now - x < 900]
-    if len(tries) >= 5:
+    ref = orders.canon_ref(req.ref)
+    ip = auth.client_ip(request)
+    # the limit on the application itself is what stops guessing: it holds however many addresses are used
+    if not RESUME_BY_IP.take(ip) or (ref and not RESUME_BY_REF.take(ref)):
         raise HTTPException(429, "Too many attempts. Please try again in 15 minutes.")
-    hit = orders.resume(req.ref, req.code)
+    hit = orders.resume(ref, req.code) if ref else None
     if not hit:
-        _RESUME_TRIES[who] = tries + [now]
         raise HTTPException(404, "We could not find an application with these details.")
-    _RESUME_TRIES.pop(who, None)
+    RESUME_BY_IP.give_back(ip)
+    RESUME_BY_REF.give_back(ref)
     oid, key = hit
     return {**orders.get(oid), "access_key": key}
 
@@ -466,10 +478,7 @@ def _kyc_response(order_id: str, res: dict, consent: str | None = None, source: 
     current = orders.get(order_id)
     if current["status"] not in ("awaiting_kyc", "kyc_rejected"):
         return {**res, "order": current}
-    details = {"customer": res["findings"], "checklist": res["checklist"], "summary": res["summary"], "consent": consent,
-               "trace": res.get("trace", []), "thresholds": res.get("thresholds"), "declared": res.get("declared"),
-               "documents": res.get("documents", {}), "masking": res.get("masking"), "source": source}
-    order = orders.apply_kyc(order_id, res["verdict"], res["raw_findings"], details, pages=pages)
+    order = orders.apply_kyc(order_id, res["verdict"], res["raw_findings"], jobs.kyc_details(res, consent, source), pages=pages)
     return {"status": "verdict", "verdict": res["verdict"], "findings": res["findings"], "checklist": res["checklist"],
             "summary": res["summary"], "order": order, "consent_id": consent}
 
@@ -478,18 +487,6 @@ def _consent_or_400(order_id: str, consent_id: str | None) -> str:
     if not consent_id or not privacy.active_consent(consent_id, order_id):
         raise HTTPException(400, "consent is required before documents can be read")
     return consent_id
-
-
-def _place(order_id: str) -> dict:
-    row = store.one("SELECT city, quote FROM orders WHERE order_id=?", (order_id,)) or {}
-    prof = (store.loads(row.get("quote"), {}) or {}).get("profile", {})
-    return {"city": row.get("city") or "", "sites": prof.get("num_sites", 1)}
-
-
-def _declared(order_id: str) -> str | None:
-    row = store.one("SELECT business FROM orders WHERE order_id=?", (order_id,))
-    name = (row or {}).get("business") or ""
-    return name if name and not name.startswith("New ") else None
 
 
 @app.post("/api/v1/orders/{order_id}/consent")
@@ -532,17 +529,28 @@ def order_kyc_case(order_id: str, req: KycRequest, x_order_key: str = Header(def
     _owner(order_id, x_order_key)
     _demo_only()
     cid = _consent_or_400(order_id, req.consent_id)
-    declared = _declared(order_id)
+    row = orders._row(order_id)
+    declared, place = orders.declared_name(row), orders.service_place(row)
     try:
         from udyam import kyc_extract
         ocr = req.ocr and kyc_extract.available()
-        res = kyc_service.verify_case_ocr(req.case_id, declared, _place(order_id)) if ocr else kyc_service.verify_case(req.case_id, declared, _place(order_id))
+        res = kyc_service.verify_case_ocr(req.case_id, declared, place) if ocr else kyc_service.verify_case(req.case_id, declared, place)
     except KeyError:
         raise HTTPException(404, f"unknown case {req.case_id}")
     return _kyc_response(order_id, res, cid, f"sample {req.case_id}" + (" (OCR)" if ocr else ""))
 
 
-@app.post("/api/v1/orders/{order_id}/kyc")
+MAX_FILE = 10 * 1024 * 1024
+
+
+@app.get("/api/v1/orders/{order_id}/kyc/result")
+def order_kyc_result(order_id: str, x_order_key: str = Header(default="")):
+    """Where the last upload has got to, and its result once it has been read."""
+    _owner(order_id, x_order_key)
+    return jobs.latest(order_id)
+
+
+@app.post("/api/v1/orders/{order_id}/kyc", status_code=202)
 def order_kyc(order_id: str,
               consent_id: str = Form(""),
               x_order_key: str = Header(default=""),
@@ -558,13 +566,18 @@ def order_kyc(order_id: str,
     for slot, up in (("gst_certificate", gst_certificate), ("udyam_certificate", udyam_certificate),
                      ("signatory_id", signatory_id), ("address_proof", address_proof)):
         if up is not None:
-            data = up.file.read()
+            data = up.file.read(MAX_FILE + 1)
+            if len(data) > MAX_FILE:
+                raise HTTPException(413, "each file can be at most 10 MB")
             if data:
                 files[slot] = data
     if not files:
         raise HTTPException(400, "no documents received")
-    res = kyc_service.verify_upload(files, _declared(order_id), _place(order_id))
-    return _kyc_response(order_id, res, consent)
+    try:
+        job_id = jobs.enqueue(order_id, consent, files)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {"status": "queued", "job_id": job_id, "order": orders.get(order_id)}
 
 
 @app.get("/health")
@@ -604,7 +617,7 @@ def advisor_messages(req: AdvisorRequest):
 
 
 class UnderstandRequest(BaseModel):
-    session_id: str = "demo"
+    session_id: str = SessionId
     text: str
     lang: str = "en"
 
@@ -635,10 +648,10 @@ def kyc_cases():
 
 
 @app.get("/api/v1/kyc/cases/{case_id}/docs/{slot}")
-def kyc_case_doc(case_id: str, slot: str, t: str = ""):
+def kyc_case_doc(case_id: str, slot: str, authorization: str = Header(default="")):
     """Specimen image for one of the 12 sample applicants."""
     if not DEMO:
-        _auth("", ("verifier",), t)
+        _auth(authorization, ("verifier",))
     from fastapi.responses import FileResponse
     path = kyc_service.case_document_path(case_id, slot)
     if not path:

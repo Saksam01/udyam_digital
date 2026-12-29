@@ -13,7 +13,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { AdminLead, AdminLeadDetail, AdminOrder, LEAD_STAGES, LEAD_STATUSES, LeadScore, ModelCard, OrderAction, Role, api, rupees, subscribe } from "@/lib/api";
+import { AdminLead, AdminLeadDetail, AdminOrder, LEAD_STAGES, LEAD_STATUSES, LeadScore, ModelCard, OrderAction, Role, api, bearer, rupees, subscribe } from "@/lib/api";
 import { Chip, ChipTone } from "./ui";
 
 export const RoleContext = createContext<Role>("sales");
@@ -378,7 +378,7 @@ export function OrdersView({ token, onOpenLead }: { token: string; onOpenLead: (
   }, [token, status, q]);
   useEffect(() => {
     load();
-    return subscribe(`/api/v1/admin/stream?t=${token}`, load);
+    return subscribe("/api/v1/admin/stream", bearer(token), load);
   }, [load, token]);
 
   return (

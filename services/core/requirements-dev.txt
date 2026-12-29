@@ -1,0 +1,2 @@
+-r requirements.txt
+pillow>=11  # draws the synthetic documents for evals/kyc

@@ -38,9 +38,8 @@ number in a reply that the engine did not produce.
   working shown on hover), one-click WhatsApp quote and hand-off to the local partner, all orders, fulfilment.
 - **Verification desk:** the only place that sees document images. Each case opens a rule-by-rule audit:
   what was read, what it was compared to, the similarity score and threshold, and where on the page it was found.
-- In this prototype one password box decides the desk; this is a demo-only role switcher for judges. Production
-  would use single sign-on (OAuth 2.0 / OpenID Connect) with short-lived JWTs, role-based access and an audit log
-  entry for every document view. Sales never sees customer documents.
+- One password box opens the desk that password belongs to. Logins are random tokens that expire after 8 hours and end on
+  sign-out. Production would add named staff accounts through single sign-on. Sales never sees customer documents.
 
 ## How it works
 
@@ -49,23 +48,25 @@ number in a reply that the engine did not produce.
       │
       ▼
  Vercel: Next.js frontend  ── REST + Server-Sent Events ──►  Google Cloud Run: FastAPI backend
- customer app and /admin                                     rules, OCR, scoring, orders, SQLite
+ customer app and /admin                                     rules, OCR, scoring, orders, PostgreSQL
                                                              calls Sarvam (voice) and Gemini (understanding, wording)
 ```
 
 | Part | How |
 |---|---|
 | Bundle and price | Profiles per business type sized by staff and sites, checked by a rule engine built from `product_catalogue.csv`. Prices are catalogue list prices, never generated text. |
-| KYC | Tesseract OCR with deskewing and watermark removal, GSTIN checksum, registry status, name matching (Levenshtein, sequence and token-sort, plus a distinctive-word check), 28 rules in total. The name typed in the app must match the documents, and the address proof must be in the city where services go in. |
+| KYC | Tesseract OCR with deskewing, lighting correction and watermark removal, a second reading before anyone is turned away, GSTIN checksum, registry status, name matching (Levenshtein, sequence and token-sort, plus a distinctive-word check), 28 rules in total. The name typed in the app must match the documents, and the address proof must be in the city where services go in. |
 | Lead score | L2-regularised logistic regression trained on `smb_leads.csv` (held-out AUC 0.70). Shown as the stage's historical activation rate times this lead's lift, with the factors that moved it. |
 | Order lifecycle | One-way state machine: quote accepted → consent and documents → verified → field dispatch → live. Nothing goes live without verification. |
-| Live updates | Server-Sent Events for both the customer tracker and the console. |
-| Access | Each order has a private key held by the customer's browser, recoverable with the resume code (5 tries per 15 minutes). Back office calls need a sales or verifier login. |
+| Document queue | Uploads are saved, encrypted, as a job and answered straight away. Workers take jobs with `FOR UPDATE SKIP LOCKED` and a 30-second lease that they keep renewing. If a worker dies, another picks the job up, and a late result from the first is refused. Errors are retried twice, then the customer is told. |
+| Saving | Each change to an order runs in one transaction that locks the order, so it is saved whole or not at all. |
+| Live updates | Server-Sent Events for both the customer tracker and the console, carried between instances and workers by PostgreSQL `LISTEN/NOTIFY`. |
+| Access | Each order has a private key held by the customer's browser, recoverable with the resume code (5 tries per 15 minutes per application, whatever address they come from). Back office calls need a sales or verifier session. Keys and tokens travel in headers, never in URLs. |
 
 ## Data and privacy (DPDP Act, 2023)
 
 - Consent is recorded as an immutable JSON artifact with a SHA-256 seal, and can be withdrawn from the app.
-- Document images are read in memory and not stored when the rules decide on their own.
+- Uploaded documents wait in the database encrypted, are deleted as soon as they have been read, and never stay longer than 24 hours.
 - Only cases that need a person keep a cleaned page image, encrypted (Fernet), deleted when the reviewer decides,
   when consent is withdrawn, or after 30 days.
 - Aadhaar numbers keep only the last 4 digits, in extracted text and on page images. PAN is masked too.
@@ -101,6 +102,11 @@ copy .env.example .env
 .venv\Scripts\python.exe -m uvicorn app:app --reload --port 8000
 ```
 On macOS or Linux use `.venv/bin/python` and `cp`. Tests: `.venv\Scripts\python.exe -m pytest -q`.
+They use SQLite. Set `TEST_DATABASE_URL` to run the same tests on PostgreSQL.
+
+**KYC accuracy.** On 240 synthetic applicants kept apart from development, no defective one was approved (0 of 108), no
+genuine one was rejected (0 of 119), and 85% of genuine ones were approved automatically, up from 37%. Method, limits and
+how to run it: [services/core/evals/kyc](services/core/evals/kyc/README.md).
 
 **Frontend**
 ```bash
@@ -115,10 +121,15 @@ Open http://localhost:3000 and http://localhost:3000/admin. For a faster start w
 
 | Variable | Purpose |
 |---|---|
-| `ADMIN_PASSWORD`, `VERIFIER_PASSWORD` | Sales console and verification desk logins |
+| `ADMIN_PASSWORD`, `VERIFIER_PASSWORD` | Sales console and verification desk logins. Use two different private passwords of 8+ characters. A login stays off until its password is set. |
+| `ADMIN_SESSION_HOURS` | How long a back-office login lasts (default 8) |
+| `TRUSTED_PROXY_HOPS` | Proxies in front of the API: 1 on Cloud Run (set in the Dockerfile), 0 when run directly |
 | `SARVAM_API_KEY` | Voice (speech to text and text to speech). Without it the browser's own voice is used. |
 | `GEMINI_API_KEY` | Free-text advisor answers and replies phrased in the customer's language. Optional. |
-| `KYC_VAULT_KEY` | Encryption key for review documents. Generated into `data/.vault_key` if not set. |
+| `KYC_VAULT_KEY` | Encryption key for documents. Required with PostgreSQL. Otherwise generated into `data/.vault_key` if not set. |
+| `DATABASE_URL` | PostgreSQL connection string. Without it the app uses a local SQLite file, which suits development only. |
+| `DB_POOL_SIZE` | Most database connections per process (default 10) |
+| `KYC_WORKERS` | Document jobs read at once inside the API (default 1). Set `0` and run `python worker.py` to read them in separate processes. |
 | `DEMO_MODE` | `1` lets the customer app run the 12 sample applicants. Set `0` for real customers. |
 | `ID_VALIDATION_MODE`, `AS_OF_DATE` | `mock` relaxes four dataset-specific conventions; `2026-07-15` is the dataset's reference date. |
 | `OCR_WORKERS` | How many documents are read in parallel (default 4). |
@@ -137,10 +148,11 @@ The frontend reads `NEXT_PUBLIC_API_BASE` for the backend address (default `http
   Every push to `main` redeploys.
 - **Backend:** Google Cloud Run from `services/core` (the Dockerfile installs Tesseract):
   ```bash
-  gcloud run deploy udyam-api --source . --region asia-south1 --allow-unauthenticated --memory 2Gi --cpu 1 --max-instances 1 --env-vars-file env.yaml
+  gcloud run deploy udyam-api --source . --region asia-south1 --allow-unauthenticated --memory 2Gi --cpu 1 --max-instances 1 --no-cpu-throttling --env-vars-file env.yaml
   ```
-  `env.yaml` holds the settings above and is never committed. One instance keeps a single database; data
-  created in the app resets when the service restarts, and the historical leads reload on start.
+  `env.yaml` holds the settings above and is never committed. With `DATABASE_URL` set, orders, leads and waiting
+  documents survive restarts. `--no-cpu-throttling` lets documents be read after the upload request has ended. Keep one API
+  instance for now: the attempt limits and advisor chats are still held in memory. Workers can be scaled freely.
 
 ## Authors
 

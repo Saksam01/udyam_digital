@@ -132,6 +132,7 @@ export interface Evidence {
   score: number | null;
   threshold: number | null;
   distinctive_token_match?: boolean | null;
+  numbers_match?: boolean | null;
   slot?: string;
   box?: [number, number, number, number];
   page_size?: [number, number];
@@ -200,14 +201,17 @@ export interface Order {
 
 export interface KycUploadResponse {
   consent_id?: string;
-  status: "verdict" | "incomplete" | "unavailable";
+  /** queued and reading: still being worked on. none: nothing has been uploaded */
+  status: "verdict" | "incomplete" | "unavailable" | "queued" | "reading" | "none";
   verdict?: "PASS" | "REVIEW" | "REJECT";
   findings?: CustomerFinding[];
   checklist?: ChecklistItem[];
   needs?: { slot: string; text: string; doc?: string | null; kind?: string }[];
   message?: string;
-  order: Order;
+  order?: Order;
 }
+
+export const isReading = (r: KycUploadResponse) => r.status === "queued" || r.status === "reading";
 
 export interface AdminLead {
   lead_id: string;
@@ -402,45 +406,77 @@ export type OrderAction = "approve" | "reject" | "mark_live" | "cancel";
 export const LEAD_STAGES = ["Lead", "Contacted", "Needs assessed", "Quote accepted", "KYC review", "KYC complete", "Activated"];
 export const LEAD_STATUSES = ["open", "review", "won", "lost"] as const;
 
-export const kycDocUrl = (caseId: string, slot: string, token = "") =>
-  `${API_BASE}/api/v1/kyc/cases/${caseId}/docs/${slot}${token ? `?t=${token}` : ""}`;
-export const samplePageUrl = (token: string, caseId: string, slot: string, v = 0) =>
-  `${API_BASE}/api/v1/admin/kyc/samples/${caseId}/pages/${slot}?t=${token}&v=${v}`;
-export const vaultPageUrl = (token: string, orderId: string, slot: string) => `${API_BASE}/api/v1/verify/orders/${orderId}/pages/${slot}?t=${token}`;
+export const kycDocUrl = (caseId: string, slot: string) => `${API_BASE}/api/v1/kyc/cases/${caseId}/docs/${slot}`;
+export const samplePageUrl = (caseId: string, slot: string, v = 0) => `${API_BASE}/api/v1/admin/kyc/samples/${caseId}/pages/${slot}?v=${v}`;
+export const vaultPageUrl = (orderId: string, slot: string) => `${API_BASE}/api/v1/verify/orders/${orderId}/pages/${slot}`;
 export type Role = "sales" | "verifier";
 
+export const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+export const SIGNED_OUT = "udyam-signed-out";
+function checkSession(status: number, token?: string) {
+  if (token && status === 401 && typeof window !== "undefined") window.dispatchEvent(new CustomEvent(SIGNED_OUT, { detail: token }));
+}
+
+/** Loads a protected image with the login in a header, so it never appears in a URL. Revoke the result when done. */
+export async function loadImage(url: string, token: string, signal?: AbortSignal): Promise<string> {
+  const res = await fetch(url, { headers: bearer(token), signal });
+  checkSession(res.status, token);
+  if (!res.ok) throw new Error(`image failed: ${res.status}`);
+  return URL.createObjectURL(await res.blob());
+}
+
+/** Server-Sent Events over fetch: EventSource cannot send headers, and keys in URLs end up in logs. */
 export function subscribe(
   path: string,
+  headers: Record<string, string>,
   onChange: (events: { kind: string; order_id: string | null; lead_id: string | null }[]) => void,
 ): () => void {
-  if (typeof window === "undefined" || typeof EventSource === "undefined") return () => {};
-  let es: EventSource | null = null;
-  let closed = false;
+  if (typeof window === "undefined") return () => {};
+  const stop = new AbortController();
   let retry: ReturnType<typeof setTimeout> | null = null;
-  const open = () => {
-    if (closed) return;
-    es = new EventSource(`${API_BASE}${path}`);
-    es.addEventListener("change", (ev) => {
-      try {
-        onChange(JSON.parse((ev as MessageEvent).data));
-      } catch {
-        /* ignore malformed */
+  const handle = (block: string) => {
+    const lines = block.split("\n");
+    if (!lines.includes("event: change")) return;
+    const data = lines.filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).join("\n");
+    try {
+      onChange(JSON.parse(data));
+    } catch {
+      /* ignore malformed */
+    }
+  };
+  const open = async () => {
+    try {
+      const res = await fetch(`${API_BASE}${path}`, { headers: { Accept: "text/event-stream", ...headers }, cache: "no-store", signal: stop.signal });
+      if (res.status === 401) {
+        checkSession(401, headers.Authorization?.replace("Bearer ", ""));
+        return;
       }
-    });
-    es.onerror = () => {
-      es?.close();
-      if (!closed)
-        retry = setTimeout(() => {
-          onChange([]);
-          open();
-        }, 1500);
-    };
+      if (res.ok && res.body) {
+        const reader = res.body.getReader();
+        const text = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += text.decode(value, { stream: true });
+          const blocks = buf.split("\n\n");
+          buf = blocks.pop() ?? "";
+          blocks.forEach(handle);
+        }
+      }
+    } catch {
+      /* dropped connection: reconnect below */
+    }
+    if (!stop.signal.aborted)
+      retry = setTimeout(() => {
+        onChange([]);
+        open();
+      }, 1500);
   };
   open();
   return () => {
-    closed = true;
+    stop.abort();
     if (retry) clearTimeout(retry);
-    es?.close();
   };
 }
 
@@ -478,7 +514,7 @@ export function rememberOrderKey(id: string, key: string) {
 export function orderKey(id: string): string {
   return typeof window === "undefined" ? "" : loadKeys()[id] ?? "";
 }
-const ok = (id: string) => ({ "X-Order-Key": orderKey(id) });
+export const orderHeader = (id: string) => ({ "X-Order-Key": orderKey(id) });
 
 async function post<T>(path: string, body: unknown, token?: string, extra?: Record<string, string>): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -486,12 +522,14 @@ async function post<T>(path: string, body: unknown, token?: string, extra?: Reco
     headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(extra ?? {}) },
     body: JSON.stringify(body),
   });
+  checkSession(res.status, token);
   if (!res.ok) throw new Error(`${path} failed: ${res.status}`);
   return res.json() as Promise<T>;
 }
 
 async function get<T>(path: string, token?: string, extra?: Record<string, string>): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, { headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(extra ?? {}) } });
+  checkSession(res.status, token);
   if (!res.ok) throw new Error(`${path} failed: ${res.status}`);
   return res.json() as Promise<T>;
 }
@@ -506,7 +544,7 @@ export const api = {
       if (o.access_key) rememberOrderKey(o.order_id, o.access_key);
       return o;
     }),
-  savePhone: (id: string, phone: string) => postStrict<{ ok: boolean }>(`/api/v1/orders/${id}/phone`, { phone }, ok(id)),
+  savePhone: (id: string, phone: string) => postStrict<{ ok: boolean }>(`/api/v1/orders/${id}/phone`, { phone }, orderHeader(id)),
   suitable: (profile: Profile, categories: string[] = [], needs: string[] = []) =>
     post<SuitableResult>("/api/v1/catalogue/suitable", { profile, categories, needs }),
   quote: (profile: Profile, items: { product_id: string; qty: number }[], price_point = "list") =>
@@ -527,11 +565,11 @@ export const api = {
       if (o.access_key) rememberOrderKey(o.order_id, o.access_key);
       return o;
     }),
-  order: (id: string) => get<Order>(`/api/v1/orders/${id}`, undefined, ok(id)),
-  assist: (id: string) => post<Order>(`/api/v1/orders/${id}/assist`, {}, undefined, ok(id)),
-  consent: (id: string, lang: string) => post<ConsentArtifact>(`/api/v1/orders/${id}/consent?lang=${lang}`, {}, undefined, ok(id)),
-  consentGet: (id: string, cid: string) => get<ConsentArtifact>(`/api/v1/consent/${cid}`, undefined, ok(id)),
-  consentWithdraw: (id: string, cid: string) => post<ConsentArtifact>("/api/v1/consent/withdraw", { consent_id: cid }, undefined, ok(id)),
+  order: (id: string) => get<Order>(`/api/v1/orders/${id}`, undefined, orderHeader(id)),
+  assist: (id: string) => post<Order>(`/api/v1/orders/${id}/assist`, {}, undefined, orderHeader(id)),
+  consent: (id: string, lang: string) => post<ConsentArtifact>(`/api/v1/orders/${id}/consent?lang=${lang}`, {}, undefined, orderHeader(id)),
+  consentGet: (id: string, cid: string) => get<ConsentArtifact>(`/api/v1/consent/${cid}`, undefined, orderHeader(id)),
+  consentWithdraw: (id: string, cid: string) => post<ConsentArtifact>("/api/v1/consent/withdraw", { consent_id: cid }, undefined, orderHeader(id)),
   kycUpload: async (id: string, files: Record<string, File>, consentId: string): Promise<KycUploadResponse> => {
     const fd = new FormData();
     fd.append("consent_id", consentId);
@@ -539,17 +577,19 @@ export const api = {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 150000);
     try {
-      const res = await fetch(`${API_BASE}/api/v1/orders/${id}/kyc`, { method: "POST", body: fd, headers: ok(id), signal: ctl.signal });
+      const res = await fetch(`${API_BASE}/api/v1/orders/${id}/kyc`, { method: "POST", body: fd, headers: orderHeader(id), signal: ctl.signal });
       if (!res.ok) throw Object.assign(new Error(`kyc failed: ${res.status}`), { status: res.status });
       return res.json();
     } finally {
       clearTimeout(timer);
     }
   },
+  kycResult: (id: string) => get<KycUploadResponse>(`/api/v1/orders/${id}/kyc/result`, undefined, orderHeader(id)),
   kycCase: (id: string, case_id: string, consentId: string, ocr = false) =>
-    post<KycUploadResponse>(`/api/v1/orders/${id}/kyc/case`, { case_id, ocr, consent_id: consentId }, undefined, ok(id)),
+    post<KycUploadResponse>(`/api/v1/orders/${id}/kyc/case`, { case_id, ocr, consent_id: consentId }, undefined, orderHeader(id)),
   ocrStatus: () => get<{ available: boolean }>("/api/v1/ocr/status"),
-  adminLogin: (password: string) => post<{ token: string; role: Role }>("/api/v1/admin/login", { password }),
+  adminLogin: (password: string) => postStrict<{ token: string; role: Role; expires_at: number }>("/api/v1/admin/login", { password }),
+  adminLogout: (token: string) => post<{ ok: boolean }>("/api/v1/admin/logout", {}, token),
   verifyQueue: (token: string) => get<AdminOrder[]>("/api/v1/verify/queue", token),
   storage: (token: string) => get<Record<string, string | number>>("/api/v1/admin/storage", token),
   overview: (token: string, q = "", stage = "", liveOnly = false, status = "open", limit = 60) =>

@@ -17,7 +17,8 @@ ENV PORT=7860 \
     PYTHONUNBUFFERED=1 \
     ID_VALIDATION_MODE=mock \
     AS_OF_DATE=2026-07-15 \
-    DEMO_MODE=1
+    DEMO_MODE=1 \
+    TRUSTED_PROXY_HOPS=1
 
 EXPOSE 7860
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT}"]

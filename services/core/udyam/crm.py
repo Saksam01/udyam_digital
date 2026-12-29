@@ -1,5 +1,5 @@
 from __future__ import annotations
-import hashlib, time
+import hashlib, hmac, time
 from udyam import store, propensity, profiles, recommender, data_loader
 
 SEG_CODE = {v: k for k, v in propensity.SEGMENT_NAME.items()}
@@ -56,19 +56,17 @@ def ensure_seed():
         store.seed_partners([r["city"] for r in rows])
         cat, raw, ct = data_loader.catalogue(), data_loader.catalogue_raw(), data_loader.city_tiers()
         base = time.time()
-        with store._lock:
-            c = store.db()
-            c.execute("BEGIN")
-            for i, r in enumerate(rows):
-                bundle = _bundle_for_seed(cat, raw, ct, r)
-                created = base - (i % 45) * 86400 - (i % 11) * 3600
-                c.execute("INSERT OR REPLACE INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-                    r["lead_id"], "seed", created, created, r["business"], r["business_type"], KEY_FOR_TYPE.get(r["business_type"]),
-                    r["segment"], r["city"], r["state"], r["language"], r["source"], r["stage"], "open", r["drop_reason"],
-                    r["employees"], r["sites"], r["gstin"], r["gst_status"], r["contact"], None, r["spend"],
-                    store.dumps(r["interest"]), r["p_activate"], store.dumps(r["signals"]), store.dumps(r["action"]), None,
-                    store.dumps(bundle) if bundle else None, None, None))
-            c.execute("COMMIT")
+        values = []
+        for i, r in enumerate(rows):
+            bundle = _bundle_for_seed(cat, raw, ct, r)
+            created = base - (i % 45) * 86400 - (i % 11) * 3600
+            values.append((
+                r["lead_id"], "seed", created, created, r["business"], r["business_type"], KEY_FOR_TYPE.get(r["business_type"]),
+                r["segment"], r["city"], r["state"], r["language"], r["source"], r["stage"], "open", r["drop_reason"],
+                r["employees"], r["sites"], r["gstin"], r["gst_status"], r["contact"], None, r["spend"],
+                store.dumps(r["interest"]), r["p_activate"], store.dumps(r["signals"]), store.dumps(r["action"]), None,
+                store.dumps(bundle) if bundle else None, None, None))
+        store.many("INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", values)
         _seed_won()
         lead_list("open", limit=300)
     finally:
@@ -80,27 +78,35 @@ def _seed_won():
         return
     cat, raw = data_loader.catalogue(), data_loader.catalogue_raw()
     base = time.time()
-    with store._lock:
-        c = store.db()
-        c.execute("BEGIN")
-        for i, r in enumerate(propensity.won_leads(data_loader.DATA_DIR)):
-            lines = [{"label": recommender.profiles.LABEL.get(pid, pid), "spec": cat[pid].name if pid in cat else pid, "qty": q,
-                      "monthly": str(round((cat[pid].pmin + cat[pid].pmax) / 2 * q, 2)) if pid in cat else "0"} for pid, q in r["items"]]
-            bundle = {"name": "Bundle bought", "monthly_ex": str(r["monthly"]), "monthly_incl": str(round(r["monthly"] * 1.18, 2)),
-                      "setup": r["setup"], "contract": r["contract"], "lines": lines}
-            created = base - (i % 45) * 86400 - (i % 7) * 3600
-            c.execute("INSERT OR IGNORE INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-                r["lead_id"], "seed", created, created, r["business"], r["business_type"], KEY_FOR_TYPE.get(r["business_type"]),
-                r["segment"], r["city"], r["state"], r["language"], r["source"], "Activated", "won", None,
-                r["employees"], r["sites"], r["gstin"], r["gst_status"], r["contact"], None, r["spend"],
-                "[]", 1.0, store.dumps(r["signals"]), None, None, store.dumps(bundle), None, None))
-        c.execute("COMMIT")
+    values = []
+    for i, r in enumerate(propensity.won_leads(data_loader.DATA_DIR)):
+        lines = [{"label": recommender.profiles.LABEL.get(pid, pid), "spec": cat[pid].name if pid in cat else pid, "qty": q,
+                  "monthly": str(round((cat[pid].pmin + cat[pid].pmax) / 2 * q, 2)) if pid in cat else "0"} for pid, q in r["items"]]
+        bundle = {"name": "Bundle bought", "monthly_ex": str(r["monthly"]), "monthly_incl": str(round(r["monthly"] * 1.18, 2)),
+                  "setup": r["setup"], "contract": r["contract"], "lines": lines}
+        created = base - (i % 45) * 86400 - (i % 7) * 3600
+        values.append((
+            r["lead_id"], "seed", created, created, r["business"], r["business_type"], KEY_FOR_TYPE.get(r["business_type"]),
+            r["segment"], r["city"], r["state"], r["language"], r["source"], "Activated", "won", None,
+            r["employees"], r["sites"], r["gstin"], r["gst_status"], r["contact"], None, r["spend"],
+            "[]", 1.0, store.dumps(r["signals"]), None, None, store.dumps(bundle), None, None))
+    store.many("INSERT INTO leads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", values)
 
 
+def owns_lead(lead_id: str | None, session_id: str) -> bool:
+    r = store.one("SELECT session_id FROM leads WHERE lead_id=? AND origin='live'", (lead_id,)) if lead_id else None
+    return bool(r and r["session_id"]) and hmac.compare_digest(r["session_id"].encode(), session_id.encode())
+
+
+@store.tx()
 def upsert_live_lead(session_id: str, profile: dict, quote: dict, lang: str = "en", business: str | None = None,
                      contact: str | None = None) -> str:
     key = session_id + ("|" + " ".join(business.lower().split()) if business else "")
     lead_id = "LV-" + hashlib.sha1(key.encode()).hexdigest()[:8].upper()
+    taken = store.one("SELECT 1 AS n FROM leads WHERE lead_id=?", (lead_id,))
+    if taken and not owns_lead(lead_id, session_id):
+        # the short id can be made to collide on purpose, so never write to someone else's lead
+        lead_id = "LV-" + hashlib.sha256(repr((session_id, business)).encode()).hexdigest()[:24].upper()
     spec = profiles.spec_for(profile.get("business_type"), profile.get("segment"))
     existing = store.one("SELECT stage, business, contact FROM leads WHERE lead_id=?", (lead_id,))
     stage = existing["stage"] if existing and STAGE_RANK.get(existing["stage"], 0) > STAGE_RANK["Needs assessed"] else "Needs assessed"
@@ -244,6 +250,7 @@ def _mask(v: str | None, keep: int = 4) -> str | None:
     return "•" * max(0, len(v) - keep) + v[-keep:]
 
 
+@store.session()
 def lead_detail(lead_id: str) -> dict:
     from udyam import orders
     r = store.one("SELECT * FROM leads WHERE lead_id=?", (lead_id,))
@@ -260,9 +267,10 @@ def lead_detail(lead_id: str) -> dict:
     return out
 
 
+@store.tx()
 def update_lead(lead_id: str, stage: str | None = None, status: str | None = None, drop_reason: str | None = None,
                 note: str | None = None, actor: str = "sales") -> dict:
-    r = store.one("SELECT stage, status FROM leads WHERE lead_id=?", (lead_id,))
+    r = store.one("SELECT stage, status FROM leads WHERE lead_id=? FOR UPDATE", (lead_id,))
     if not r:
         raise KeyError(lead_id)
     fields: dict = {}
@@ -296,6 +304,7 @@ def update_lead(lead_id: str, stage: str | None = None, status: str | None = Non
     return lead_detail(lead_id)
 
 
+@store.session()
 def lead_list(status: str = "open", live_only: bool = False, q: str | None = None, limit: int = 100) -> dict:
     where, args = [], []
     if status == "open":
@@ -306,13 +315,14 @@ def lead_list(status: str = "open", live_only: bool = False, q: str | None = Non
     if live_only:
         where.append("origin='live'")
     if q:
-        where.append("(business LIKE ? OR city LIKE ? OR business_type LIKE ? OR lead_id LIKE ?)")
-        args += [f"%{q}%"] * 4
+        where.append("(LOWER(business) LIKE ? OR LOWER(city) LIKE ? OR LOWER(business_type) LIKE ? OR LOWER(lead_id) LIKE ?)")
+        args += [f"%{q.lower()}%"] * 4
     cond = " WHERE " + " AND ".join(where) if where else ""
     rows = store.q(f"SELECT * FROM leads{cond} ORDER BY p_activate DESC, updated_at DESC LIMIT ?", (*args, limit))
     return {"leads": [_public(r) for r in rows], "matched": store.one(f"SELECT COUNT(*) AS n FROM leads{cond}", tuple(args))["n"]}
 
 
+@store.session()
 def overview(limit: int = 60, stage: str | None = None, q: str | None = None, live_only: bool = False, status: str = "open") -> dict:
     where, args = [], []
     if status == "open":
@@ -326,8 +336,8 @@ def overview(limit: int = 60, stage: str | None = None, q: str | None = None, li
     if live_only:
         where.append("origin='live'")
     if q:
-        where.append("(business LIKE ? OR city LIKE ? OR business_type LIKE ? OR lead_id LIKE ?)")
-        args += [f"%{q}%"] * 4
+        where.append("(LOWER(business) LIKE ? OR LOWER(city) LIKE ? OR LOWER(business_type) LIKE ? OR LOWER(lead_id) LIKE ?)")
+        args += [f"%{q.lower()}%"] * 4
     cond = " WHERE " + " AND ".join(where) if where else ""
     leads = store.q(f"SELECT * FROM leads{cond} ORDER BY p_activate DESC LIMIT ?", (*args, limit))
     matched = store.one(f"SELECT COUNT(*) AS n FROM leads{cond}", tuple(args))["n"]
@@ -344,7 +354,7 @@ def overview(limit: int = 60, stage: str | None = None, q: str | None = None, li
         "awaiting_review": len(review),
         "in_fulfilment": len(active),
         "activated": store.one("SELECT COUNT(*) AS n FROM orders WHERE status='live'")["n"],
-        "quotes_open_value": store.one("SELECT COALESCE(SUM(json_extract(bundle,'$.monthly_ex')),0) AS v FROM leads WHERE status IN ('open','review') AND bundle IS NOT NULL AND stage IN ('Quote accepted','KYC complete','KYC review')")["v"],
+        "quotes_open_value": store.one(f"SELECT COALESCE(SUM({store.json_number('bundle', 'monthly_ex')}),0) AS v FROM leads WHERE status IN ('open','review') AND bundle IS NOT NULL AND stage IN ('Quote accepted','KYC complete','KYC review')")["v"],
     }
     events = store.q("SELECT e.ts, e.kind, e.text, e.actor, l.business FROM events e LEFT JOIN leads l ON l.lead_id=e.lead_id ORDER BY e.id DESC LIMIT 15")
     return {
@@ -357,6 +367,7 @@ def overview(limit: int = 60, stage: str | None = None, q: str | None = None, li
     }
 
 
+@store.tx()
 def do_action(lead_id: str, action_id: str, actor: str = "sales") -> dict:
     r = store.one("SELECT * FROM leads WHERE lead_id=?", (lead_id,))
     if not r:

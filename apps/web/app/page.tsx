@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { House, MessageSquareText, Package, ShieldCheck } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { api, Order, Profile, Quote, orderKey, subscribe } from "@/lib/api";
+import { api, Order, Profile, Quote, orderHeader, subscribe } from "@/lib/api";
 import { Lang, t } from "@/lib/i18n";
 import AdvisorChat, { ProceedMeta } from "@/components/AdvisorChat";
 import KycPanel from "@/components/KycPanel";
@@ -25,6 +25,9 @@ function safeSet(key: string, value: string | null) {
     /* storage unavailable */
   }
 }
+
+// proves which leads are ours, so it has to be unguessable
+const newSessionId = () => "web-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 export default function Page() {
   const [tab, setTab] = useState<Tab>("home");
@@ -54,7 +57,7 @@ export default function Page() {
   }, []);
 
   const newSession = () => {
-    const sid = "web-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    const sid = newSessionId();
     safeSet("udyam_sid", sid);
     return sid;
   };
@@ -85,7 +88,7 @@ export default function Page() {
     }
     let sid = safeGet("udyam_sid");
     if (!sid) {
-      sid = "web-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      sid = newSessionId();
       safeSet("udyam_sid", sid);
     }
     setSessionId(sid);
@@ -122,7 +125,7 @@ export default function Page() {
   useEffect(() => {
     if (!orderId) return;
     const refresh = () => api.order(orderId).then(setOrderState).catch(() => {});
-    const stop = subscribe(`/api/v1/orders/${orderId}/stream?k=${encodeURIComponent(orderKey(orderId))}`, refresh);
+    const stop = subscribe(`/api/v1/orders/${orderId}/stream`, orderHeader(orderId), refresh);
     const onVis = () => {
       if (!document.hidden) refresh();
     };

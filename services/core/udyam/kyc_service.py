@@ -1,4 +1,5 @@
 from __future__ import annotations
+import itertools
 from datetime import date
 from udyam import data_loader, kyc_engine, kyc_extract as KX, llm
 
@@ -120,6 +121,87 @@ def verify_upload(files: dict[str, bytes], declared: str | None = None, place: d
         docs, problems = out["docs"], out["problems"]
         _vision_fallback(files, docs, problems)
 
+        first = _judge(docs, problems, declared, place, reg)
+        if first.get("verdict") != "PASS":
+            return _second_look(first, files, docs, problems, declared, place, reg)
+        return _finish(first, docs)
+    return _finish(_judge(docs, problems, declared, place, reg), docs)
+
+
+# which printed fields each automatic rejection rests on
+RESTS_ON = {"R1": ["gst.gstin"], "R2": ["gst.gstin"], "R3": ["gst.gstin", "gst.address"], "R4": ["gst.gstin"], "R5": ["gst.gstin"],
+            "R6": ["gst.gstin", "gst.legal_name"], "R10": ["gst.legal_name", "gst.trade_name"], "R12": ["udyam.udyam_number"], "R13": ["udyam.udyam_number"],
+            "R14": ["udyam.udyam_number", "udyam.state"], "R15": ["udyam.udyam_number"], "R22": ["sig.valid_till"],
+            "R24": ["sig.name", "gst.legal_name"], "R27": ["bill.bill_date"], "R27b": ["bill.bill_date"],
+            "R31": ["gst.trade_name", "gst.legal_name"], "R32": ["bill.address", "gst.address"]}
+READ_FIELDS = {"gst": ("gstin", "legal_name", "trade_name", "constitution", "address"), "sig": ("name", "business", "valid_till"),
+               "bill": ("billed_to", "address", "bill_date"), "udyam": ("udyam_number", "enterprise_name", "city", "state", "date_of_registration")}
+MISREAD = {"R1", "R13"}  # a number that cannot exist is a reading mistake far more often than a forgery
+MAX_DIFFERENCES = 8
+SURE = 50  # Tesseract word confidence, 0-100. Most misread identifiers score below this.
+
+
+def _second_look(first: dict, files: dict, docs: dict, problems: list, declared, place, reg) -> dict:
+    """Nobody is turned away on one reading. Read the pages again, prepared differently, and compare.
+
+    Names, addresses and numbers may come from either reading, because each is checked against something else.
+    Dates have nothing to be checked against, so when the readings differ the stricter one counts.
+    A rejection stands only if both readings agree on the fields behind it and the reader was sure of them.
+    Otherwise a person decides.
+    """
+    again = KX.process_many(files, set(reg.gst.keys()), second=True)
+    extra = {t: d for t, d in again["docs"].items() if t not in docs}
+    docs.update(extra)
+    found = {d["slot"] for d in extra.values()}
+    problems = [p for p in problems if p["slot"] not in found]
+
+    differ, options = set(), []
+    unsure = {f"{t}.{f}" for t, d in docs.items() for f, c in (d.get("conf") or {}).items() if c < SURE}
+    for t, d in docs.items():
+        other = (again["docs"].get(t) or {}).get("fields")
+        if t in extra or not other:
+            continue
+        for f in READ_FIELDS[t]:
+            a, b = d["fields"].get(f) or "", other.get(f) or ""
+            if a == b:
+                continue
+            differ.add(f"{t}.{f}")
+            if not a or not b:
+                d["fields"][f] = a or b
+            elif f in ("valid_till", "bill_date"):
+                d["fields"][f] = max(a, b) if f == "bill_date" and max(a, b) > kyc_engine.AS_OF.isoformat() else min(a, b)
+            else:
+                options.append((t, f, (a, b)))
+    best = None
+    for pick in itertools.product((0, 1), repeat=min(len(options), MAX_DIFFERENCES)):
+        for (t, f, values), i in zip(options, pick):
+            docs[t]["fields"][f] = values[i]
+        got = _judge(docs, problems, declared, place, reg)
+        sev = [RANK[x["severity"]] for x in got.get("raw_findings", [])]
+        score = (got["status"] != "verdict", max(sev, default=0), sum(sev))
+        if best is None or score < best[0]:
+            best = (score, got, {t: dict(d["fields"]) for t, d in docs.items()})
+    _, out, fields = best
+    for t, d in docs.items():
+        d["fields"] = fields[t]
+    if out["status"] == "verdict":
+        for f in out["raw_findings"]:
+            if f["severity"] == "HARD" and (f["code"] in MISREAD or (differ | unsure) & set(RESTS_ON.get(f["code"], []))):
+                f["severity"] = "REVIEW"
+                f["message"] += " (the page was hard to read, so this needs a person)"
+                for t in out["trace"]:
+                    if t["code"] == f["code"] and t["result"] == "fail":
+                        t["result"] = "review"
+        worst = max((RANK[f["severity"]] for f in out["raw_findings"]), default=0)
+        out["verdict"] = {3: "REJECT", 2: "REVIEW"}.get(worst, "PASS")
+        out["findings"] = friendly(out["raw_findings"])
+        out["checklist"] = checklist(out["raw_findings"], "udyam" in docs)
+    return _finish(out, docs)
+
+
+def _judge(docs: dict, problems: list, declared: str | None, place: dict | None, reg) -> dict:
+    """Turn what was read into a verdict, or a list of what the customer still has to send."""
+    docs, problems = dict(docs), [dict(p) for p in problems]
     blurred = set()
     for p in list(problems):
         dt = next((t for t, s in KX.DOC_SLOT.items() if s == p["slot"]), None)
@@ -127,11 +209,14 @@ def verify_upload(files: dict[str, bytes], declared: str | None = None, place: d
         if dt and p.get("reason") == "unrecognised" and q is not None and q < KX.BLUR_MIN and dt not in docs:
             blurred.add(dt)
             p["blurred"] = True
-    for t, d in docs.items():
+    for t, d in list(docs.items()):
         miss = [f for f in KX.required_fields(t) if not (d["fields"].get(f) or "").strip()]
         if t == "gst" and not d["fields"].get("gstin"):
             miss = ["gstin"] if "gstin" not in miss else miss
-        if miss:
+        if miss and d["quality"] < KX.BLUR_MIN:
+            blurred.add(t)
+            del docs[t]
+        elif miss:
             problems.append({"slot": KX.DOC_SLOT[t], "reason": "missing_fields", "fields": miss})
 
     needs = []
@@ -179,6 +264,13 @@ def verify_upload(files: dict[str, bytes], declared: str | None = None, place: d
     res = kyc_engine.assess(app, reg, lead)
     res["business"] = gst.get("trade_name") or None
     out = _package(res, app)
+    return out
+
+
+def _finish(out: dict, docs: dict) -> dict:
+    """Attach the page images and highlight boxes the verifier sees."""
+    if out["status"] != "verdict":
+        return out
     pages = {d["slot"]: {"png": d.get("page"), "size": d.get("page_size"), "boxes": d.get("boxes", {}), "doctype": t}
              for t, d in docs.items() if d.get("page")}
     _locate(out["trace"], pages)
