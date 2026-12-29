@@ -16,8 +16,9 @@ import {
   XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { AdminOrder, Evidence, KycOcrResult, KycSample, Thresholds, TraceItem, api, kycDocUrl, rupees, samplePageUrl, subscribe, vaultPageUrl } from "@/lib/api";
+import { AdminOrder, Evidence, KycOcrResult, KycSample, Thresholds, TraceItem, api, bearer, kycDocUrl, rupees, samplePageUrl, subscribe, vaultPageUrl } from "@/lib/api";
 import { Chip, ChipTone } from "./ui";
+import { AuthImg } from "./AuthImg";
 import { OrderControls, ago } from "./AdminPanels";
 
 const DOC_ORDER = ["gst", "udyam", "sig", "bill"] as const;
@@ -51,7 +52,7 @@ function ScoreBar({ e, th, result }: { e: Evidence; th?: Thresholds; result?: Tr
   if (e.score == null) return null;
   const pass = e.threshold ?? th?.pass ?? 0.95;
   const review = th?.review ?? 0.8;
-  const ok = e.score >= pass && e.distinctive_token_match !== false;
+  const ok = e.score >= pass && e.distinctive_token_match !== false && e.numbers_match !== false;
   const color = result === "fail" ? "bg-danger-600" : ok ? "bg-success-600" : e.score >= review ? "bg-warning-600" : "bg-danger-600";
   return (
     <div className="mt-2">
@@ -62,16 +63,17 @@ function ScoreBar({ e, th, result }: { e: Evidence; th?: Thresholds; result?: Tr
       </div>
       <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] text-ink-500">
         <span className="font-semibold tabular-nums text-ink-900">
-          Similarity {pct(e.score)} {ok ? "≥" : "<"} {pct(pass)}
+          Similarity {pct(e.score)} {e.score >= pass ? "≥" : "<"} {pct(pass)}
         </span>
         {e.distinctive_token_match === false && <span className="font-semibold text-danger-600">distinctive word differs</span>}
+        {e.numbers_match === false && <span className="font-semibold text-danger-600">a number differs</span>}
         <span>review band {pct(review)}–{pct(pass)}</span>
       </div>
     </div>
   );
 }
 
-function PageView({ src, e, label }: { src: string | null; e: Evidence | null; label: string }) {
+function PageView({ src, token, e, label }: { src: string | null; token: string; e: Evidence | null; label: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [src]);
   if (!src || failed)
@@ -87,8 +89,7 @@ function PageView({ src, e, label }: { src: string | null; e: Evidence | null; l
   const [w, h] = e?.page_size ?? [1, 1];
   return (
     <figure className="relative overflow-hidden rounded-2xl bg-white ring-1 ring-line-200">
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src={src} alt={label} onError={() => setFailed(true)} className="block w-full" />
+      <AuthImg src={src} token={token} alt={label} onFail={() => setFailed(true)} className="block w-full" />
       {box && (
         <span
           className="pointer-events-none absolute rounded-sm ring-[3px] ring-brand-500"
@@ -116,6 +117,7 @@ export function AuditDrawer({
   trace,
   thresholds,
   pageUrl,
+  token,
   footer,
   onClose,
 }: {
@@ -125,6 +127,7 @@ export function AuditDrawer({
   trace: TraceItem[];
   thresholds?: Thresholds;
   pageUrl: (slot: string) => string | null;
+  token: string;
   footer?: React.ReactNode;
   onClose: () => void;
 }) {
@@ -248,7 +251,7 @@ export function AuditDrawer({
                 </button>
               ))}
             </div>
-            {selDoc && <PageView src={pageUrl(sel?.evidence?.slot ?? DOC_SLOT[selDoc])} e={sel && docOf(sel) === selDoc ? sel.evidence ?? null : null} label={DOC_LABEL[selDoc]} />}
+            {selDoc && <PageView token={token} src={pageUrl(sel?.evidence?.slot ?? DOC_SLOT[selDoc])} e={sel && docOf(sel) === selDoc ? sel.evidence ?? null : null} label={DOC_LABEL[selDoc]} />}
             <p className="mt-2 flex items-start gap-1.5 text-[11px] leading-snug text-ink-500">
               <Info size={12} className="mt-0.5 shrink-0" />
               The highlighted box is where the OCR read the field. Page images are the cleaned copy the OCR used; any Aadhaar number has its first 8 digits blacked out.
@@ -274,7 +277,7 @@ export function ReviewDesk({ token }: { token: string }) {
   }, [token]);
   useEffect(() => {
     load();
-    return subscribe(`/api/v1/admin/stream?t=${token}`, load);
+    return subscribe("/api/v1/admin/stream", bearer(token), load);
   }, [load, token]);
 
   return (
@@ -350,7 +353,8 @@ export function ReviewDesk({ token }: { token: string }) {
           verdict={open.kyc?.verdict ?? "REVIEW"}
           trace={open.kyc?.trace ?? []}
           thresholds={open.kyc?.thresholds}
-          pageUrl={(slot) => (open.vault?.slots?.[slot] ? vaultPageUrl(token, open.order_id, slot) : null)}
+          pageUrl={(slot) => (open.vault?.slots?.[slot] ? vaultPageUrl(open.order_id, slot) : null)}
+          token={token}
           onClose={() => setOpen(null)}
           footer={<OrderControls order={open} token={token} onDone={() => (setOpen(null), load())} />}
         />
@@ -427,8 +431,7 @@ export function KycSamplesView({ token }: { token: string }) {
               <div className="mt-3 grid grid-cols-4 gap-1.5">
                 {r.documents.map((s) => (
                   <button key={s} onClick={() => setAudit({ id: r.case_id, ocr: !!res })} title={DOC_LABEL[SLOT_DOC[s]]} className="press overflow-hidden rounded-lg ring-1 ring-line-200">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={kycDocUrl(r.case_id, s, token)} alt={DOC_LABEL[SLOT_DOC[s]]} loading="lazy" className="aspect-[3/4] w-full bg-surface-50 object-cover object-top" />
+                    <AuthImg src={kycDocUrl(r.case_id, s)} token={token} alt={DOC_LABEL[SLOT_DOC[s]]} className="aspect-[3/4] w-full bg-surface-50 object-cover object-top" />
                   </button>
                 ))}
               </div>
@@ -491,7 +494,8 @@ export function KycSamplesView({ token }: { token: string }) {
           verdict={auditRes?.verdict ?? auditRow.verdict}
           trace={auditRes?.trace ?? auditRow.trace ?? []}
           thresholds={auditRes?.thresholds ?? auditRow.thresholds}
-          pageUrl={(slot) => (auditRes ? samplePageUrl(token, auditRow.case_id, slot, nonce) : auditRow.documents.includes(slot) ? kycDocUrl(auditRow.case_id, slot, token) : null)}
+          pageUrl={(slot) => (auditRes ? samplePageUrl(auditRow.case_id, slot, nonce) : auditRow.documents.includes(slot) ? kycDocUrl(auditRow.case_id, slot) : null)}
+          token={token}
           onClose={() => setAudit(null)}
         />
       )}

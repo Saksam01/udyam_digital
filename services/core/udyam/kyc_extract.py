@@ -116,12 +116,19 @@ def quality(gray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def _remove_watermark(bgr):
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    out = bgr.copy()
-    out[(hsv[..., 1] > 40) & (hsv[..., 2] > 120)] = 255
-    gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
-    return cv2.divide(gray, cv2.GaussianBlur(gray, (0, 0), 30), scale=255)
+def _clean(bgr, second: bool = False):
+    """Even out the lighting, then keep each pixel's brightest channel: coloured stamps and watermarks fade, dark ink stays whole.
+
+    second=True prepares the page differently, so that a second reading does not simply repeat the first one's mistakes.
+    """
+    h, w = bgr.shape[:2]
+    small = cv2.resize(bgr, (max(1, w // 8), max(1, h // 8)), interpolation=cv2.INTER_AREA)
+    paper = cv2.GaussianBlur(cv2.dilate(small, np.ones((5, 5), np.uint8)), (0, 0), 4)
+    flat = cv2.divide(bgr, cv2.resize(paper, (w, h), interpolation=cv2.INTER_LINEAR), scale=255)
+    low, high = (50, 225) if second else (50, 200)
+    if second:
+        flat = cv2.GaussianBlur(flat, (0, 0), 0.8)
+    return np.clip((flat.max(axis=2).astype(np.float32) - low) * (255 / (high - low)), 0, 255).astype(np.uint8)
 
 
 def _skew(gray) -> float:
@@ -170,7 +177,7 @@ def _tesseract_lines(gray, psm: int = 6) -> tuple[str, list[dict]]:
     try:
         cv2.imwrite(path, gray)
         out = subprocess.run([_tess() or "tesseract", path, "-", "-l", "eng", "--psm", str(psm), "tsv"],
-                             capture_output=True, text=True, timeout=60).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
     finally:
         try:
             os.unlink(path)
@@ -189,9 +196,10 @@ def _tesseract_lines(gray, psm: int = 6) -> tuple[str, list[dict]]:
         x, y, w, h = int(c[6]), int(c[7]), int(c[8]), int(c[9])
         g = groups.get(key)
         if g is None:
-            g = groups[key] = {"words": [], "boxes": []}
+            g = groups[key] = {"words": [], "boxes": [], "conf": []}
             order.append(key)
         g["words"].append(word)
+        g["conf"].append(float(c[10]))
         g["boxes"].append([x, y, w, h])
     lines = []
     for key in order:
@@ -199,7 +207,7 @@ def _tesseract_lines(gray, psm: int = 6) -> tuple[str, list[dict]]:
         xs = [b[0] for b in g["boxes"]]; ys = [b[1] for b in g["boxes"]]
         x2 = [b[0] + b[2] for b in g["boxes"]]; y2 = [b[1] + b[3] for b in g["boxes"]]
         lines.append({"text": " ".join(g["words"]), "box": [min(xs), min(ys), max(x2) - min(xs), max(y2) - min(ys)],
-                      "words": list(zip(g["words"], g["boxes"]))})
+                      "words": list(zip(g["words"], g["boxes"])), "conf": min(g["conf"])})
     return "\n".join(l["text"] for l in lines), lines
 
 
@@ -324,29 +332,29 @@ def classify(text: str) -> str | None:
     return best if scores[best] >= 3 else None
 
 
-def read_image(data: bytes) -> dict:
+def read_image(data: bytes, second: bool = False) -> dict:
     """OCR one upload."""
     bgr = _decode(data)
     if bgr is None:
         print("kyc upload: cannot decode file, first bytes", data[:12].hex(), "size", len(data))
         return {"ok": False, "reason": "unreadable_file"}
     cropped = _crop_page(bgr)
-    best = _read(_resize(cropped))
+    best = _read(_resize(cropped), second)
     if best["label_score"] < 3 and cropped.shape != bgr.shape:
-        whole = _read(_resize(bgr))
+        whole = _read(_resize(bgr), second)
         if whole["label_score"] > best["label_score"]:
             best = whole
             cropped = bgr
     if best["angle"] in (90, 180, 270):
-        upright = _read(_resize(np.ascontiguousarray(np.rot90(cropped, k={90: 1, 180: 2, 270: 3}[int(best["angle"])]))))
+        upright = _read(_resize(np.ascontiguousarray(np.rot90(cropped, k={90: 1, 180: 2, 270: 3}[int(best["angle"])]))), second)
         if upright["label_score"] >= best["label_score"]:
             best = upright
     return best
 
 
-def _read(bgr) -> dict:
+def _read(bgr, second: bool = False) -> dict:
     q = quality(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
-    clean = _remove_watermark(bgr)
+    clean = _clean(bgr, second)
     est = _best_angle(clean)
     angles = [0.0] if abs(est) < 0.3 else [est, 0.0]
     angles += [a for a in (90, 270, 180) if a not in angles]
@@ -382,22 +390,28 @@ def _date(s: str | None) -> str | None:
             return None
     else:
         y, mo, d = m.groups()
+    if not 2000 <= int(y) <= 2099:
+        return None
     try:
         return date(int(y), int(mo), int(d)).isoformat()
     except ValueError:
         return None
 
 
+# printers slash or dot the zero, which OCR often reports as one of these
+AS_DIGIT = str.maketrans("OQD@IL", "000011")
+
+
 def _udyam_no(s: str | None) -> str:
     if not s:
         return ""
-    m = re.search(r"UDYAM[\s-]*([A-Z]{2})[\s-]*(\d{2})[\s-]*(\d{7})", s.upper().replace("O", "0") if False else s.upper())
-    return f"UDYAM-{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
+    m = re.search(r"UDYAM[\s-]*([A-Z]{2})[\s-]*([0-9OQDIL@]{2})[\s-]*([0-9OQDIL@]{7})(?![0-9A-Z])", s.upper())
+    return f"UDYAM-{m.group(1)}-{m.group(2).translate(AS_DIGIT)}-{m.group(3).translate(AS_DIGIT)}" if m else ""
 
 
 def _repair_gstin_any(cand: str, registry_keys):
     from udyam.kyc_rules import validate_gstin
-    raw = re.sub(r"[^0-9A-Z]", "", cand.upper())
+    raw = re.sub(r"[^0-9A-Z]", "", cand.upper().replace("@", "0"))
     fixed, edits = repair_gstin(raw, registry_keys)
     if edits is not None:
         return fixed, edits
@@ -410,7 +424,7 @@ def _repair_gstin_any(cand: str, registry_keys):
     if not hits and len(raw) == 16 and registry_keys is not None:
         for t in tries:
             f2, e2 = repair_gstin(t, registry_keys)
-            if e2 is not None:
+            if e2 is not None and f2 in registry_keys:
                 hits.add(f2)
     if len(hits) == 1:
         return hits.pop(), 2
@@ -438,8 +452,7 @@ def parse(doctype: str, text: str, registry_keys=None, lines: list[dict] | None 
         if current is None or NOISE.search(line):
             continue
         for frag in STRIP_FRAGMENTS:
-            if line.lower().startswith(frag):
-                line = line[len(frag):].strip()
+            line = re.sub(r"^\W*" + frag, "", line, flags=re.I).strip()
         wrap = doctype in WRAP and current in WRAP[doctype]
         if (wrap and extra < 2) or not values.get(current):
             values[current] = _join(values.get(current, ""), line)
@@ -454,12 +467,13 @@ def parse(doctype: str, text: str, registry_keys=None, lines: list[dict] | None 
                 x1 = min(b[0] for b in bs); y1 = min(b[1] for b in bs)
                 boxes[k] = [x1, y1, max(b[0] + b[2] for b in bs) - x1, max(b[1] + b[3] for b in bs) - y1]
         out["_boxes"] = boxes
+        out["_conf"] = {k: min(lines[i]["conf"] for i in idxs if i < len(lines)) for k, idxs in where.items() if any(i < len(lines) for i in idxs)}
     if doctype == "gst":
-        raw = out.get("gstin", "") or ""
+        raw = (out.get("gstin", "") or "").replace("@", "0")
         m = re.search(r"[0-9A-Z]{2}[0-9A-Z ]{12,16}", raw.upper())
         cand = m.group(0) if m else raw
         if not re.fullmatch(r"[0-9A-Z]{15}", re.sub(r"\s", "", cand.upper())):
-            m = re.search(r"\b\d{2}[A-Z0-9]{13}\b", text.upper())
+            m = re.search(r"\b\d{2}[A-Z0-9]{13}\b", text.upper().replace("@", "0"))
             cand = m.group(0) if m else cand
         fixed, edits = _repair_gstin_any(cand, registry_keys) if cand else ("", None)
         out["gstin_read"] = re.sub(r"\s", "", cand.upper()) if cand else ""
@@ -515,7 +529,7 @@ def _tess_plain(gray, psm: int, whitelist: str) -> str:
     try:
         cv2.imwrite(path, gray)
         return subprocess.run([_tess() or "tesseract", path, "-", "-l", "eng", "--psm", str(psm),
-                               "-c", f"tessedit_char_whitelist={whitelist}"], capture_output=True, text=True, timeout=30).stdout
+                               "-c", f"tessedit_char_whitelist={whitelist}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
     finally:
         try:
             os.unlink(path)
@@ -544,16 +558,16 @@ def _reread_gstin(img, box, registry_keys, current: str) -> str | None:
     return None
 
 
-def process_one(data: bytes, registry_keys=None) -> dict:
+def process_one(data: bytes, registry_keys=None, second: bool = False) -> dict:
     """OCR plus parsing for a single upload."""
-    r = read_image(data)
+    r = read_image(data, second)
     if not r.get("ok"):
         return {"ok": False, "reason": r.get("reason", "unreadable_file")}
     doctype = classify(r["text"])
     if not doctype:
         return {"ok": False, "reason": "unrecognised", "quality": r["quality"]}
     fields = parse(doctype, r["text"], registry_keys, r["lines"])
-    boxes = fields.pop("_boxes", {})
+    boxes, conf = fields.pop("_boxes", {}), fields.pop("_conf", {})
     if doctype == "gst" and boxes.get("gstin"):
         better = _reread_gstin(r["image"], boxes["gstin"], registry_keys, fields.get("gstin", ""))
         if better:
@@ -568,16 +582,16 @@ def process_one(data: bytes, registry_keys=None) -> dict:
             masked += 1
     img, hits = redact_image(r["image"], r["lines"])
     ok, png = cv2.imencode(".png", img)
-    return {"ok": True, "doctype": doctype, "fields": fields, "quality": r["quality"], "boxes": boxes,
+    return {"ok": True, "doctype": doctype, "fields": fields, "quality": r["quality"], "boxes": boxes, "conf": conf,
             "page": png.tobytes() if ok else None, "page_size": [int(img.shape[1]), int(img.shape[0])],
             "masked": {"fields": masked, "image_regions": hits}}
 
 
-def process_many(files: dict[str, bytes], registry_keys=None) -> dict:
+def process_many(files: dict[str, bytes], registry_keys=None, second: bool = False) -> dict:
     """files: slot name -> bytes."""
     docs, problems = {}, []
     with ThreadPoolExecutor(max_workers=max(1, int(os.getenv("OCR_WORKERS", "4")))) as ex:
-        futs = {slot: ex.submit(process_one, data, registry_keys) for slot, data in files.items() if data}
+        futs = {slot: ex.submit(process_one, data, registry_keys, second) for slot, data in files.items() if data}
         results = {slot: f.result() for slot, f in futs.items()}
     for slot, res in results.items():
         if not res.get("ok"):

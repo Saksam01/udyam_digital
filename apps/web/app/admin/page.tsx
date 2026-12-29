@@ -21,7 +21,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { AdminLead, AdminOrder, AdminOverview, ModelCard, Role, api, rupees, subscribe } from "@/lib/api";
+import { AdminLead, AdminOrder, AdminOverview, ModelCard, Role, SIGNED_OUT, api, bearer, rupees, subscribe } from "@/lib/api";
 import { Chip, ChipTone, CountUp, IconTile, LiveDot, Tone } from "@/components/ui";
 import { AccelLogo, AccelMark } from "@/components/Logo";
 import { LeadDrawer, ORDER_STATUS, OrderControls, OrdersView, QuickActions, RoleContext, ScoreTip } from "@/components/AdminPanels";
@@ -144,7 +144,7 @@ export default function Admin() {
   useEffect(() => {
     if (!token) return;
     load();
-    const stop = subscribe(`/api/v1/admin/stream?t=${token}`, () => {
+    const stop = subscribe("/api/v1/admin/stream", bearer(token), () => {
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => {
         load();
@@ -171,14 +171,20 @@ export default function Admin() {
       setRole(r);
       setView(r === "verifier" ? "desk" : "today");
       setToken(tk);
-    } catch {
-      setErr("Wrong password.");
+    } catch (e) {
+      const s = (e as { status?: number }).status;
+      setErr(s === 401 ? "Wrong password." : s === 429 ? "Too many attempts. Try again in 15 minutes." : "Could not sign in. Please try again.");
     } finally {
       setBusy(false);
     }
   }
 
   function logout() {
+    if (token) api.adminLogout(token).catch(() => {});
+    forget();
+  }
+
+  function forget() {
     try {
       window.sessionStorage.removeItem("udyam_admin");
       window.sessionStorage.removeItem("udyam_role");
@@ -188,6 +194,17 @@ export default function Admin() {
     setToken(null);
     setData(null);
   }
+
+  useEffect(() => {
+    if (!token) return;
+    const out = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== token) return;
+      forget();
+      setErr("Your session has ended. Please sign in again.");
+    };
+    window.addEventListener(SIGNED_OUT, out);
+    return () => window.removeEventListener(SIGNED_OUT, out);
+  }, [token]);
 
   if (!token) {
     return (
@@ -506,8 +523,8 @@ function PrivacyView({ token }: { token: string }) {
     api.storage(token).then(setR).catch(() => setR(null));
   }, [token]);
   const tiles: [string, string, string][] = [
-    ["Database", "SQLite on disk", "services/core/data/udyam.db"],
-    ["Document photos", "Not stored", `Only review cases, encrypted, max ${r?.vault_max_days ?? 30} days · ${r?.orders_with_documents_held ?? 0} held now`],
+    ["Database", r?.database === "PostgreSQL" ? "PostgreSQL" : "SQLite file", String(r?.engine ?? "")],
+    ["Document photos", "Deleted once read", `Kept for review cases only, encrypted, max ${r?.vault_max_days ?? 30} days · ${r?.orders_with_documents_held ?? 0} held now`],
     ["KYC record", `${r?.record_retention_days ?? 180} days`, "Masked fields, verdict and audit trail"],
     ["Consents", `${r?.consents ?? "–"} recorded`, `${r?.consents_withdrawn ?? 0} withdrawn`],
   ];

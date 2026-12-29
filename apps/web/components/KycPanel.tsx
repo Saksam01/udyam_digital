@@ -20,7 +20,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { api, ChecklistItem, CustomerFinding, KycCase, KycUploadResponse, Order, kycDocUrl } from "@/lib/api";
+import { api, ChecklistItem, CustomerFinding, KycCase, KycUploadResponse, Order, isReading, kycDocUrl } from "@/lib/api";
 import { Lang, t } from "@/lib/i18n";
 import { prepareUpload } from "@/lib/upload";
 import LangPill from "./LangPill";
@@ -79,6 +79,54 @@ export default function KycPanel({
       .then((s) => setOcrOk(s.available))
       .catch(() => setOcrOk(false));
   }, []);
+
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+    };
+  }, []);
+
+  /** Asks until the documents have been read. A dropped connection is not a failure: the work goes on without us. */
+  async function untilRead(id: string, first: KycUploadResponse): Promise<KycUploadResponse | null> {
+    let r = first;
+    const giveUp = Date.now() + 10 * 60 * 1000;
+    while (isReading(r)) {
+      await new Promise((done) => setTimeout(done, 1500));
+      if (gone.current) return null;
+      if (Date.now() > giveUp) throw new Error("still reading");
+      try {
+        r = await api.kycResult(id);
+      } catch {
+        /* offline for a moment: ask again */
+      }
+    }
+    return gone.current ? null : r;
+  }
+
+  // the page was closed or refreshed while documents were being read
+  useEffect(() => {
+    if (!order || (order.status !== "awaiting_kyc" && order.status !== "kyc_rejected")) return;
+    const id = order.order_id;
+    api
+      .kycResult(id)
+      .then(async (now) => {
+        if (gone.current || !isReading(now)) return;
+        setBusy(true);
+        try {
+          const r = await untilRead(id, now);
+          if (!r) return;
+          setResp(r);
+          if (r.order) onOrder(r.order);
+        } catch {
+          setErr(t(lang, "netErr"));
+        } finally {
+          if (!gone.current) setBusy(false);
+        }
+      })
+      .catch(() => {});
+  }, [order?.order_id]);
 
   const orderKey = order ? `udyam_consent_${order.order_id}` : "";
   useEffect(() => {
@@ -199,9 +247,10 @@ export default function KycPanel({
     setBusy(true);
     setErr("");
     try {
-      const r = await api.kycUpload(order.order_id, files, consentId);
+      const r = await untilRead(order.order_id, await api.kycUpload(order.order_id, files, consentId));
+      if (!r) return;
       setResp(r);
-      onOrder(r.order);
+      if (r.order) onOrder(r.order);
     } catch (e) {
       const status = (e as { status?: number }).status;
       setErr(status ? `${t(lang, "uploadFail")} (${status})` : t(lang, "netErr"));
@@ -218,7 +267,7 @@ export default function KycPanel({
     try {
       const r = await api.kycCase(order.order_id, id, consentId, useOcr && ocrOk);
       setResp(r);
-      onOrder(r.order);
+      if (r.order) onOrder(r.order);
     } catch {
       setErr(t(lang, "netErr"));
     } finally {

@@ -60,6 +60,7 @@ def _lead_update(lead_id: str, **fields):
         crm.rescore(lead_id)
 
 
+@store.tx()
 def create_order(lead_id: str, quote: dict, business: str | None, city: str | None) -> dict:
     oid = "ACC-" + uuid.uuid4().hex[:8].upper()
     lines = [{"product_id": l["product_id"], "label": l.get("label") or l["name"], "spec": l.get("spec") or l["name"],
@@ -107,6 +108,12 @@ def set_phone(order_id: str, phone: str) -> bool:
     return True
 
 
+def canon_ref(ref: str | None) -> str | None:
+    """One spelling per application, so writing a number differently does not earn extra guesses."""
+    r = re.sub(r"\s", "", ref or "").upper()
+    return r if re.fullmatch(r"ACC-[0-9A-F]{8}", r) else clean_phone(r)
+
+
 def resume(ref: str, code: str) -> tuple[str, str] | None:
     """Order id or mobile number plus the 6-digit code given at order time."""
     ref = (ref or "").strip().upper().replace(" ", "")
@@ -132,9 +139,10 @@ def access_key(order_id: str) -> str | None:
     return r["access_key"] if r else None
 
 
+@store.tx()
 def request_assist(order_id: str) -> dict:
     """The customer asks for a local channel partner to help with paperwork."""
-    o = _row(order_id)
+    o = _row(order_id, lock=True)
     if not o:
         raise KeyError(order_id)
     part = store.partner_for(o.get("city"), "Channel partner")
@@ -144,8 +152,19 @@ def request_assist(order_id: str) -> dict:
     return get(order_id)
 
 
-def _row(order_id: str) -> dict | None:
-    return store.one("SELECT * FROM orders WHERE order_id=?", (order_id,))
+def _row(order_id: str, lock: bool = False) -> dict | None:
+    """lock: hold the order until the transaction ends, so two people cannot change it at once."""
+    return store.one("SELECT * FROM orders WHERE order_id=?" + (" FOR UPDATE" if lock else ""), (order_id,))
+
+
+def declared_name(o: dict) -> str | None:
+    name = o.get("business") or ""
+    return name if name and not name.startswith("New ") else None
+
+
+def service_place(o: dict) -> dict:
+    prof = (store.loads(o.get("quote"), {}) or {}).get("profile", {})
+    return {"city": o.get("city") or "", "sites": prof.get("num_sites", 1)}
 
 
 def _save(order_id: str, **fields):
@@ -197,11 +216,12 @@ def _verified_name(order_id: str, lead_id: str, summary: dict):
         _lead_update(lead_id, business=name)
 
 
+@store.tx()
 def apply_kyc(order_id: str, verdict: str, findings: list[dict], details: dict | None = None, actor: str = "customer",
               pages: dict | None = None) -> dict:
     """pages: cleaned, Aadhaar-redacted page images."""
     from udyam import privacy
-    o = _row(order_id)
+    o = _row(order_id, lock=True)
     if not o:
         raise KeyError(order_id)
     c = privacy.consent_for_order(order_id)
@@ -232,8 +252,9 @@ def apply_kyc(order_id: str, verdict: str, findings: list[dict], details: dict |
     return get(order_id)
 
 
+@store.tx()
 def resolve_review(order_id: str, decision: str, note: str = "", actor: str = "admin") -> dict:
-    o = _row(order_id)
+    o = _row(order_id, lock=True)
     if not o or o["status"] != "kyc_review":
         raise ValueError("order is not waiting for review")
     from udyam import privacy
@@ -256,9 +277,10 @@ def resolve_review(order_id: str, decision: str, note: str = "", actor: str = "a
 ADMIN_ACTIONS = ("approve", "reject", "mark_live", "cancel")
 
 
+@store.tx()
 def admin_set_status(order_id: str, action: str, note: str = "", actor: str = "admin") -> dict:
-    from udyam import privacy
-    o = _row(order_id)
+    from udyam import jobs, privacy
+    o = _row(order_id, lock=True)
     if not o:
         raise KeyError(order_id)
     st = o["status"]
@@ -282,6 +304,7 @@ def admin_set_status(order_id: str, action: str, note: str = "", actor: str = "a
         if st in ("live", "cancelled"):
             raise ValueError(f"order is already {st}")
         privacy.purge(order_id, f"cancelled by {actor}")
+        jobs.cancel(order_id)
         _save(order_id, status="cancelled")
         _lead_update(o["lead_id"], status="lost", drop_reason=note or "Cancelled by Accel")
         store.log("cancelled", f"Order cancelled by {actor}{suffix}", o["lead_id"], order_id, actor)
@@ -290,14 +313,15 @@ def admin_set_status(order_id: str, action: str, note: str = "", actor: str = "a
     return get(order_id, admin=True)
 
 
+@store.session()
 def list_orders(status: str | None = None, q: str | None = None, limit: int = 100) -> list[dict]:
     where, args = [], []
     if status:
         where.append("o.status=?")
         args.append(status)
     if q:
-        where.append("(o.business LIKE ? OR o.order_id LIKE ? OR o.city LIKE ? OR o.lead_id LIKE ?)")
-        args += [f"%{q}%"] * 4
+        where.append("(LOWER(o.business) LIKE ? OR LOWER(o.order_id) LIKE ? OR LOWER(o.city) LIKE ? OR LOWER(o.lead_id) LIKE ?)")
+        args += [f"%{q.lower()}%"] * 4
     sql = "SELECT o.order_id FROM orders o" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY o.updated_at DESC LIMIT ?"
     return [get(r["order_id"], admin=True) for r in store.q(sql, (*args, limit))]
 
@@ -309,8 +333,9 @@ def _finish_if_done(o: dict, lines: list[dict]):
         store.log("live", "All services are live", o["lead_id"], o["order_id"], "system")
 
 
+@store.tx()
 def erase_kyc(order_id: str):
-    o = _row(order_id)
+    o = _row(order_id, lock=True)
     if not o:
         return
     kyc = store.loads(o["kyc"], {}) or {}
@@ -324,26 +349,32 @@ def tick_all():
         tick(r["order_id"])
 
 
+def _due(l: dict, now: float) -> bool:
+    return l["kind"] == "digital" and l["state"] == "in_progress" and now >= l.get("due", 0)
+
+
 def tick(order_id: str):
+    """Puts digital services live when they are due. Called on every read, so it only locks when there is work."""
     o = _row(order_id)
-    if not o or o["status"] not in ("in_progress", "approved"):
+    if not o or o["status"] not in ("in_progress", "approved") or not any(_due(l, _now()) for l in store.loads(o["lines"], [])):
         return
-    lines = store.loads(o["lines"], [])
-    changed = False
-    now = _now()
-    for l in lines:
-        if l["kind"] == "digital" and l["state"] == "in_progress" and now >= l.get("due", 0):
-            l["state"] = "live"
-            l["live_ts"] = now
-            changed = True
+    with store.tx():
+        o = _row(order_id, lock=True)
+        if o["status"] not in ("in_progress", "approved"):
+            return
+        lines, now = store.loads(o["lines"], []), _now()
+        due = [l for l in lines if _due(l, now)]
+        for l in due:
+            l["state"], l["live_ts"] = "live", now
             store.log("line_live", f"{l['label']} is live", o["lead_id"], order_id, "system")
-    if changed:
-        _save(order_id, lines=lines)
-        _finish_if_done(_row(order_id), lines)
+        if due:
+            _save(order_id, lines=lines)
+            _finish_if_done(_row(order_id), lines)
 
 
+@store.tx()
 def advance_line(order_id: str, product_id: str, actor: str = "admin") -> dict:
-    o = _row(order_id)
+    o = _row(order_id, lock=True)
     if not o:
         raise KeyError(order_id)
     if o["status"] != "in_progress":
@@ -368,6 +399,7 @@ def advance_line(order_id: str, product_id: str, actor: str = "admin") -> dict:
 STATE_TEXT = {"queued": "Waiting for verification", "scheduled": "Visit scheduled", "in_progress": "Being set up", "live": "Live"}
 
 
+@store.session()
 def get(order_id: str, admin: bool = False, verifier: bool = False) -> dict | None:
     tick(order_id)
     o = _row(order_id)

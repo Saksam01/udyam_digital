@@ -34,3 +34,7 @@ build/
 
 *.tsbuildinfo
 env.yaml
+
+# per-applicant output of the KYC accuracy test; the summaries are kept
+services/core/evals/kyc/results/*.json*
+services/core/evals/kyc/results/*.failures.txt

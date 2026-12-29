@@ -55,12 +55,14 @@ GENERIC = {"the", "and", "pvt", "ltd", "llp", "co"}
 
 def _base(s): return unicodedata.normalize("NFKC", s or "").lower()
 def _clean(s): return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", s)).strip()
+# capital I, small l and 1 (and O and 0) are the same shape in many fonts, so neither OCR nor a person can tell them apart
+LOOKALIKE = str.maketrans("i10", "llo")
 def norm_business(s, drop_suffix=False):
     s = re.sub(BUSINESS_PREFIX, "", _base(s))
     for pat, rep in SUFFIX: s = re.sub(pat, rep, s)
     if drop_suffix: s = re.sub(r"\b(pvt ltd|ltd|llp|co)\b", " ", s)
-    return _clean(s)
-def norm_person(s): return _clean(re.sub(PERSON_HONORIFIC, " ", _base(s)))
+    return _clean(s).translate(LOOKALIKE)
+def norm_person(s): return _clean(re.sub(PERSON_HONORIFIC, " ", _base(s))).translate(LOOKALIKE)
 
 def levenshtein(a, b):
     if len(a) < len(b): a, b = b, a
@@ -93,6 +95,19 @@ def match_name(a: str, b: str, kind: str = "business") -> dict:
     score = similarity(na, nb); tok_ok = distinctive(na) == distinctive(nb)
     band = "PASS" if score >= PASS and tok_ok else ("REVIEW" if score >= REVIEW else "FAIL")
     return {"score": score, "distinctive_token_match": tok_ok, "band": band}
+
+def match_address(a: str, b: str) -> dict:
+    """Similar text is not enough: shop 19 and shop 199 on one street are different premises, so every number must agree."""
+    m = match_name(a, b)
+    numbers = [[n.lstrip("0") or "0" for n in re.findall(r"\d+", x or "")] for x in (a, b)]
+    same = numbers[0] == numbers[1]
+    return {**m, "numbers_match": same, "ok": m["score"] >= PASS and same}
+
+def same_place(a: str, b: str) -> bool:
+    """Is place a named in text b, allowing for one or two misread letters? Andhra Pradesh must not pass as Madhya Pradesh."""
+    want, words = _clean(_base(a)), _clean(_base(b)).split()
+    n = len(want.split())
+    return any(1 - levenshtein(want, " ".join(words[i:i + n])) / max(len(want), 1) >= 0.85 for i in range(len(words) - n + 1))
 
 def match_legal_name(a: str, b: str) -> dict:
     (pa, ba), (pb, bb) = split_prop(a), split_prop(b)
@@ -158,7 +173,7 @@ def assess(app: dict, reg: Registry, lead: dict | None = None) -> dict:
     def ev(doc, field, extracted, ref_src, reference, m=None, threshold=PASS):
         return {"doc": doc, "field": field, "extracted": extracted, "reference_source": ref_src, "reference": reference,
                 "score": (m or {}).get("score"), "threshold": threshold if m else None,
-                "distinctive_token_match": (m or {}).get("distinctive_token_match")}
+                "distinctive_token_match": (m or {}).get("distinctive_token_match"), "numbers_match": (m or {}).get("numbers_match")}
 
     def plain(doc, field, extracted, ref_src, reference):
         return {"doc": doc, "field": field, "extracted": extracted, "reference_source": ref_src, "reference": reference, "score": None, "threshold": None}
@@ -186,7 +201,7 @@ def assess(app: dict, reg: Registry, lead: dict | None = None) -> dict:
             check("R2", "gst", "GSTIN check digit is correct", v["checksum_ok"], "HARD", "GSTIN checksum invalid - possible typo or tampering",
                   "Check the GSTIN on your certificate", {**gev, "reference_source": "mod-36 check digit", "reference": v["gstin"][:14] + gstin_check_char(v["gstin"][:14])})
         if v.get("state"):
-            check("R3", "gst", "GSTIN state code matches the address", v["state"] in g["address"], "HARD", "GSTIN state code differs from address state", None,
+            check("R3", "gst", "GSTIN state code matches the address", same_place(v["state"], g["address"]), "HARD", "GSTIN state code differs from address state", None,
                   plain("gst", "state", g["address"], f"GSTIN state code {v['gstin'][:2]}", v["state"]))
         if v["format_ok"]:
             check("R4", "gst", "GSTIN exists in the GST registry", r is not None, "HARD", "GSTIN not found in GST registry", None,
@@ -197,13 +212,15 @@ def assess(app: dict, reg: Registry, lead: dict | None = None) -> dict:
         m = match_legal_name(g["legal_name"], r["legal_name"])
         check("R6", "gst", "Legal name matches the GST registry", m["band"] == "PASS", "HARD" if m["band"] == "FAIL" else "REVIEW",
               f"legal name vs registry {m['score']} ({m['band']})", None, ev("gst", "legal name", g["legal_name"], SRC["gst_reg"], r["legal_name"], m))
-        ma = match_name(g["address"], r["principal_place_of_business"])
-        check("R7", "gst", "Address matches the GST registry", ma["score"] >= PASS, "REVIEW", "address differs from registry", None,
+        ma = match_address(g["address"], r["principal_place_of_business"])
+        check("R7", "gst", "Address matches the GST registry", ma["ok"], "REVIEW", "address differs from registry", None,
               ev("gst", "address", g["address"], SRC["gst_reg"], r["principal_place_of_business"], ma))
     owner, biz = split_prop(g["legal_name"])
     if biz and not gst_unreadable:
         m = match_name(biz, g["trade_name"])
-        check("R10", "gst", "Business in the legal name matches the trade name", m["band"] == "PASS", "HARD",
+        # one letter apart is more likely a reading slip than another business, so a person looks instead of an automatic rejection
+        slip = m["score"] >= PASS and levenshtein(distinctive(norm_business(biz)), distinctive(norm_business(g["trade_name"]))) <= 1
+        check("R10", "gst", "Business in the legal name matches the trade name", m["band"] == "PASS", "REVIEW" if slip else "HARD",
               f"certificate internally inconsistent: '{biz}' vs trade name '{g['trade_name']}'", None,
               ev("gst", "legal name (business part)", biz, "GST certificate trade name", g["trade_name"], m))
     declared = (app.get("declared") or "").strip()
@@ -237,7 +254,7 @@ def assess(app: dict, reg: Registry, lead: dict | None = None) -> dict:
         uev = plain("udyam", "Udyam number", uv["udyam"], "Udyam format", "UDYAM-SS-DD-NNNNNNN")
         check("R13", "udyam", "Udyam number format is valid", uv["format_ok"], "HARD", "Udyam number format invalid", None, uev)
         if uv["format_ok"]:
-            check("R14", "udyam", "Udyam state code matches the certificate", uv["state"] == u["state"], "HARD", "Udyam state code differs from certificate state", None,
+            check("R14", "udyam", "Udyam state code matches the certificate", same_place(uv["state"] or "", u["state"]), "HARD", "Udyam state code differs from certificate state", None,
                   plain("udyam", "state", u["state"], "Udyam number state code", uv["state"]))
         check("R15", "udyam", "Udyam number exists in the Udyam registry", ur is not None, "HARD", "Udyam number not in registry", None,
               plain("udyam", "Udyam number", uv["udyam"], SRC["udyam_reg"], uv["udyam"] if ur else "no record"))
@@ -245,7 +262,7 @@ def assess(app: dict, reg: Registry, lead: dict | None = None) -> dict:
             m = match_name(u["enterprise_name"], ur["enterprise_name"])
             check("R16", "udyam", "Enterprise name matches the Udyam registry", m["band"] == "PASS", "REVIEW", "Udyam name differs from registry", None,
                   ev("udyam", "enterprise name", u["enterprise_name"], SRC["udyam_reg"], ur["enterprise_name"], m))
-            check("R17", "udyam", "City matches the Udyam registry", ur["city"] == u["city"], "REVIEW", "Udyam city differs from registry", None,
+            check("R17", "udyam", "City matches the Udyam registry", same_place(ur["city"], u["city"]), "REVIEW", "Udyam city differs from registry", None,
                   plain("udyam", "city", u["city"], SRC["udyam_reg"], ur["city"]))
             check("R18", "udyam", "Registration date matches the Udyam registry", u.get("date_of_registration") == ur["date_of_registration"], "INFO",
                   "Udyam registration date differs from the registry record", None,
@@ -280,8 +297,8 @@ def assess(app: dict, reg: Registry, lead: dict | None = None) -> dict:
         m = match_name(b["billed_to"], g["trade_name"])
         check("R28", "bill", "Bill is in the business's name", m["band"] == "PASS", "REVIEW", "bill name differs from GST trade name", None,
               ev("bill", "billed to", b["billed_to"], SRC["gst"], g["trade_name"], m))
-        ma = match_name(b["address"], g["address"])
-        check("R29", "bill", "Bill address matches the GST address", ma["score"] >= PASS, "REVIEW", "bill address differs from GST address", None,
+        ma = match_address(b["address"], g["address"])
+        check("R29", "bill", "Bill address matches the GST address", ma["ok"], "REVIEW", "bill address differs from GST address", None,
               ev("bill", "supply address", b["address"], SRC["gst"], g["address"], ma))
     worst = max((SEV[x.severity] for x in f), default=0)
     verdict = {3: "REJECT", 2: "REVIEW", 1: "PASS", 0: "PASS"}[worst]

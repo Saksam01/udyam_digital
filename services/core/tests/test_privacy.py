@@ -1,4 +1,3 @@
-import os
 import numpy as np
 import pytest
 from udyam import data_loader, kyc_engine, kyc_extract, kyc_service, orders, privacy, recommender, store
@@ -71,7 +70,7 @@ def test_review_pages_are_encrypted_and_deleted_after_the_decision():
     c = privacy.create_consent(o["order_id"], o["lead_id"])
     pages = {"signatory_id": {"png": b"\x89PNG fake page", "size": [10, 10], "boxes": {}, "doctype": "sig"}}
     orders.apply_kyc(o["order_id"], "REVIEW", [], {"consent": c["consent_id"]}, pages=pages)
-    raw = open(os.path.join(privacy.VAULT_DIR, o["order_id"], "signatory_id.bin"), "rb").read()
+    raw = bytes(store.one("SELECT data FROM vault_pages WHERE order_id=? AND slot='signatory_id'", (o["order_id"],))["data"])
     assert b"fake page" not in raw
     assert privacy.get_page(o["order_id"], "signatory_id") == b"\x89PNG fake page"
     orders.resolve_review(o["order_id"], "approve", "ok")
